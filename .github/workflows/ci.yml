@@ -11,15 +11,20 @@ permissions:
 jobs:
   compile:
     runs-on: ubuntu-24.04
-    container: nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
     env:
       CUDAARCHS: "80"
+      CUDACXX: /usr/local/cuda-12.8/bin/nvcc
       CMAKE_BUILD_TYPE: Release
     steps:
-      - name: Install build tools
+      - name: Install CUDA compiler and headers
         run: |
-          apt-get update -qq
-          apt-get install -y --no-install-recommends cmake g++ git ninja-build
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/keyring.deb" \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          echo "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba  $RUNNER_TEMP/keyring.deb" | sha256sum --check
+          sudo dpkg -i "$RUNNER_TEMP/keyring.deb"
+          sudo apt-get update -qq -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            ninja-build cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 libcurand-dev-12-8
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
