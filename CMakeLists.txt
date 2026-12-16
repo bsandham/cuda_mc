@@ -9,7 +9,9 @@ list(APPEND CMAKE_PROGRAM_PATH "/usr/local/cuda/bin")
 project(cuda_mc LANGUAGES CUDA)
 
 include(GNUInstallDirs)
-include(CTest)
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+endif()
 
 add_library(cuda_mc INTERFACE)
 add_library(cuda_mc::cuda_mc ALIAS cuda_mc)
@@ -18,7 +20,7 @@ target_include_directories(cuda_mc INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
-if(BUILD_TESTING)
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(test_engine tests/engine.cu)
     target_link_libraries(test_engine PRIVATE cuda_mc::cuda_mc)
     add_test(NAME engine COMMAND test_engine)

@@ -1,0 +1,35 @@
+name: CUDA build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
+    env:
+      CUDAARCHS: "80"
+      CMAKE_BUILD_TYPE: Release
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends cmake g++ git ninja-build
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compile CUDA tests and benchmarks
+        run: |
+          cmake -S . -B build -G Ninja
+          cmake --build build -j 2
+      - name: Test installed headers on the host
+        run: |
+          cmake --install build --prefix "$PWD/build/prefix"
+          cmake -S tests/consumer -B build/consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/build/prefix"
+          cmake --build build/consumer
+          ./build/consumer/check_install

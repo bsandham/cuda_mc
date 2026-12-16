@@ -1,5 +1,4 @@
-#include <cuda_mc/engine.cuh>
-#include <cuda_mc/moments.cuh>
+#include <cuda_mc/fused.cuh>
 #include <cuda_mc/normal.cuh>
 #include <cuda_mc/philox.cuh>
 
@@ -67,6 +66,42 @@ struct Store {
     }
 };
 
+// Independently simulate only path lifetimes on the host, one transition at
+// a time. Count issued rounds without using ballots or the GPU's chunk maxima.
+template<class Schedule>
+std::uint64_t reference_work(Process process, unsigned first, unsigned end, unsigned horizon) {
+    unsigned left[32]{};
+    unsigned next = first;
+    auto fill = [&] {
+        for (auto& remaining : left)
+            if (!remaining && next < end)
+                remaining = std::min(horizon, process.start(next++).stop);
+    };
+    fill();
+    std::uint64_t rounds = 0;
+    [[maybe_unused]] unsigned since_poll = 0;
+    for (;;) {
+        unsigned vacancies = 0;
+        bool advanced = false;
+        for (auto& remaining : left) {
+            if (remaining) {
+                --remaining;
+                advanced = true;
+            }
+            vacancies += remaining == 0;
+        }
+        if (!advanced) break;
+        ++rounds;
+        if constexpr (Schedule::paths_per_warp > 32) {
+            if (++since_poll == Schedule::interval || vacancies == 32) {
+                if (vacancies >= Schedule::threshold) fill();
+                since_poll = 0;
+            }
+        }
+    }
+    return rounds * 32;
+}
+
 template<class Schedule>
 void test_paths(int paths, int horizon, unsigned mode, bool measure) {
     const unsigned warps = gpu::warp_count<Schedule>(paths);
@@ -84,7 +119,7 @@ void test_paths(int paths, int horizon, unsigned mode, bool measure) {
     for (unsigned w = 0; w < warps; ++w) {
         unsigned first = w * Schedule::paths_per_warp;
         unsigned end = std::min(unsigned(paths), first + Schedule::paths_per_warp);
-        unsigned live = 0, longest = 0;
+        unsigned live = 0;
         for (unsigned i = first; i < end; ++i) {
             auto s = process.start(i);
             const unsigned steps = std::min(s.stop, unsigned(horizon));
@@ -93,15 +128,13 @@ void test_paths(int paths, int horizon, unsigned mode, bool measure) {
             REQUIRE(r.visits == 1 && r.id == i && r.hash == s.hash);
             REQUIRE(r.steps == steps && r.stopped == (steps == s.stop));
             live += steps;
-            longest = std::max(longest, steps);
         }
         if (!measure) continue;
         REQUIRE(slots[w] >= live && slots[w] % 32 == 0);
         // With mode 3, 16 paths stop immediately and the others run 9 steps.
         // Admit 16 at step 8 and the final 16 at step 16, then drain for 9.
         if (mode == 3) REQUIRE(slots[w] == 32 * (8 + 8 + 9));
-        if (Schedule::paths_per_warp == 32 || mode < 2)
-            REQUIRE(slots[w] == 32 * longest * ((end - first + 31) / 32));
+        REQUIRE(slots[w] == reference_work<Schedule>(process, first, end, horizon));
     }
 }
 
@@ -135,14 +168,23 @@ struct Save {
 template<class Source>
 void test_streams() {
     constexpr int n = 8195;
-    Buffer<float> reference(n), actual(n);
+    Buffer<float> reference(n), actual(n), split(n);
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (std::uint64_t key : {0ULL, 42ULL, 0xffffffffffffffffULL}) {
         check(gpu::launch<gpu::Fixed>(n, 17, Noise<Source>{key}, Save{reference.data}, stream));
         check(gpu::launch<gpu::Refill<3, 3>>(n, 17, Noise<Source>{key}, Save{actual.data}, stream));
+        // Deliberately split inside a Sobol group, switch schedule and launch
+        // out of order. Both the sampler and the emitter need global IDs.
+        check(cudaMemsetAsync(split.data, 0xff, n * sizeof(float), stream));
+        check(gpu::launch<gpu::Refill<4, 8, 97>>({515, n - 515}, 17, Noise<Source>{key},
+                                                 Save{split.data}, stream));
+        check(gpu::launch<gpu::Fixed>({0, 515}, 17, Noise<Source>{key}, Save{split.data}, stream));
         check(cudaStreamSynchronize(stream));
-        for (int i = 0; i < n; ++i) REQUIRE(actual[i] == reference[i]);
+        for (int i = 0; i < n; ++i) {
+            REQUIRE(actual[i] == reference[i]);
+            REQUIRE(split[i] == reference[i]);
+        }
     }
     check(cudaStreamDestroy(stream));
 }
@@ -223,6 +265,52 @@ void test_philox() {
     REQUIRE(data[2].x != data[4].x || data[2].y != data[4].y);
 }
 
+// A large common offset exposes cancellation in a naive sum of squares.
+struct Project {
+    __device__ double operator()(unsigned id, const Process::State& state, unsigned steps,
+                                 bool stopped) const {
+        if (id != state.id) return -1e12;
+        return 1e9 + (id % 7) + steps + (stopped ? 1 : 0);
+    }
+};
+
+template<class Schedule>
+void test_fused(int n) {
+    const gpu::PathRange range{~0u - unsigned(n - 1), n};
+    Buffer<gpu::Moments> result(1);
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    std::size_t bytes = 0;
+    auto run = [&](void* scratch) {
+        return gpu::launch_moments<Schedule>(range, 65, Process{2}, Project{},
+                                             result.data, scratch, bytes, stream);
+    };
+    check(run(nullptr));
+    REQUIRE(bytes > 0);
+    void* scratch;
+    check(cudaMalloc(&scratch, bytes));
+    const auto required = bytes;
+    --bytes;
+    REQUIRE(run(scratch) == cudaErrorInvalidValue);
+    REQUIRE(bytes == required);
+    check(run(scratch));
+    check(cudaStreamSynchronize(stream));
+
+    double sum = 0, squares = 0;
+    for (int i = 0; i < n; ++i) {
+        unsigned id = range.first + i;
+        const auto stop = Process{2}.start(id).stop;
+        const double centred = id % 7 + std::min(stop, 65u) + (stop <= 65);
+        sum += centred;
+        squares += centred * centred;
+    }
+    REQUIRE(result[0].count == unsigned(n));
+    REQUIRE(std::abs(result[0].mean - (1e9 + sum / n)) < 1e-6);
+    REQUIRE(std::abs(result[0].m2 - (squares - sum * sum / n)) < 1e-5 * n);
+    check(cudaFree(scratch));
+    check(cudaStreamDestroy(stream));
+}
+
 void test_moments(int n) {
     Buffer<double> data(n);
     Buffer<gpu::Moments> result(1);
@@ -252,11 +340,17 @@ void test_moments(int n) {
 int main() {
     REQUIRE(gpu::launch<gpu::Fixed>(0, 1, Process{}, Store{}) == cudaErrorInvalidValue);
     REQUIRE(gpu::launch<gpu::Refill<>>(32, -1, Process{}, Store{}) == cudaErrorInvalidValue);
+    REQUIRE(gpu::launch<gpu::Fixed>({~0u, 2}, 1, Process{}, Store{}) == cudaErrorInvalidValue);
+    std::size_t bytes = 0;
+    REQUIRE(gpu::launch_moments<gpu::Fixed>({~0u, 2}, 1, Process{}, Project{}, nullptr,
+                                             nullptr, bytes) == cudaErrorInvalidValue);
     for (int n : {1, 31, 32, 33, 127, 511, 512, 513, 4099}) {
         test_paths<gpu::Fixed>(n, 65, 2, true);
         test_paths<gpu::Refill<1, 1>>(n, 65, 2, true);
         test_paths<gpu::Refill<>>(n, 65, 2, true);
-        test_paths<gpu::Refill<32, 3, 97>>(n, 65, 2, false);
+        test_paths<gpu::Refill<32, 3, 97>>(n, 65, 2, true);
+        test_paths<gpu::Refill<7, 5, 101>>(n, 65, 2, true);
+        test_paths<gpu::Refill<>>(n, 65, 2, false);
     }
     test_paths<gpu::Refill<>>(2051, 1, 0, true);
     test_paths<gpu::Refill<>>(2051, 17, 1, true);
@@ -265,9 +359,18 @@ int main() {
     test_streams<gpu::Sobol<>>();
     test_streams<gpu::Sobol<32>>();
     test_streams<gpu::Philox>();
+    test_rng<1>();
+    test_rng<2>();
+    test_rng<4>();
     test_rng<8>();
+    test_rng<16>();
     test_rng<32>();
     test_philox();
+    for (int n : {1, 31, 32, 33, 513, 100003}) {
+        test_fused<gpu::Fixed>(n);
+        test_fused<gpu::Refill<>>(n);
+        test_fused<gpu::Refill<32, 3, 97>>(n);
+    }
     test_moments(1);
     test_moments(100003);
     std::puts("CUDA engine invariants passed");
