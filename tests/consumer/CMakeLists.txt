@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(cuda_mc_consumer LANGUAGES CUDA)
+project(cuda_mc_consumer LANGUAGES CXX CUDA)
 
 find_package(cuda_mc CONFIG REQUIRED)
 add_executable(check_install main.cu)

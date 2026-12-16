@@ -1,38 +1,21 @@
-// Compile the device paths through the installed CMake target. These calls
-// must reject invalid sizes before touching CUDA, even on a CPU-only runner.
-#include <cuda_mc/fused.cuh>
-#include <cuda_mc/normal.cuh>
-#include <cuda_mc/philox.cuh>
+#include <cuda_mc/engine.cuh>
 
 struct Walk {
-    struct State {
-        cuda_mc::NormalStream<cuda_mc::Philox> rng;
-        float x;
-    };
-    __device__ State start(unsigned id) const {
-        return {cuda_mc::NormalStream<cuda_mc::Philox>::start(42, id), 0};
-    }
-    __device__ bool step(State& s, unsigned) const {
-        s.x += s.rng.next();
-        return s.x < -1;
-    }
+    __device__ float start(unsigned) const { return 0; }
+    __device__ bool step(float& x, unsigned, float z) const { return (x += z) < -4; }
+    __device__ float finish(unsigned, float x, unsigned, bool) const { return x; }
 };
 
-struct Value {
-    __device__ float operator()(unsigned, const Walk::State& s, unsigned, bool) const {
-        return s.x;
-    }
-};
+// Instantiate the installed kernel and check validation on a CPU-only runner.
+void run(cuda_mc::Engine& engine, cuda_mc::Moments* out) {
+    engine.launch({0, 1024}, Walk{}, out, nullptr);
+}
 
 int main() {
-    using Schedule = cuda_mc::Refill<>;
-    static_assert(cuda_mc::warp_count<Schedule>(513) == 2);
-    static_assert(cuda_mc::PathRange{~0u, 1}.valid());
-    static_assert(!cuda_mc::PathRange{~0u, 2}.valid());
-    std::size_t bytes = 0;
-    if (cuda_mc::launch<Schedule>(0, 10, Walk{}, Value{}) != cudaErrorInvalidValue)
-        return 1;
-    if (cuda_mc::launch_moments<Schedule>({0, 100}, 0, Walk{}, Value{}, nullptr,
-                                          nullptr, bytes) != cudaErrorInvalidValue)
-        return 2;
+    for (int steps : {0, -1, 1001}) {
+        try {
+            cuda_mc::Engine engine(1024, steps, 42);
+            return 1;
+        } catch (const std::invalid_argument&) {}
+    }
 }

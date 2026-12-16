@@ -24,16 +24,17 @@ jobs:
           sudo dpkg -i "$RUNNER_TEMP/keyring.deb"
           sudo apt-get update -qq -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
-            ninja-build cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 libcurand-dev-12-8
+            ninja-build cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Compile CUDA tests and benchmarks
+      - name: Compile engine, tests and benchmark
         run: |
           cmake -S . -B build -G Ninja
           cmake --build build -j 2
-      - name: Test installed headers on the host
+      - name: Test PathNet parity and installed package
         run: |
+          ctest --test-dir build -R "^sobol$" --no-tests=error --output-on-failure
           cmake --install build --prefix "$PWD/build/prefix"
           cmake -S tests/consumer -B build/consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/build/prefix"
           cmake --build build/consumer

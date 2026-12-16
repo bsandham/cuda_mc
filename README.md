@@ -1,206 +1,94 @@
 # cuda_mc
 
-A header-only CUDA Monte Carlo engine for paths that may finish early.
-It adapts the lane refill strategy from [simd_mc](https://github.com/bsandham/simd_mc)
-to GPU warps. Neither the CPU project nor a separate Sobol installation is required.
+A CUDA Monte Carlo engine with one execution path. Each step consumes one
+standard normal draw. Each completed path contributes one scalar to FP64
+statistics.
 
-## Build and test
+## Build
 
-Use CMake 3.25 or newer, a CUDA toolkit with C++17 support, and an NVIDIA GPU
-with compute capability 8.0 or later. The tests and benchmarks run on the GPU.
-This project has been tested with CUDA 12.8 on an RTX 4070 SUPER.
+Use CMake 3.25+, a C++23 compiler with `<experimental/simd>` and a CUDA
+toolkit that supports C++17 and CUB. Tested with GCC 13 and 14, CUDA 12.8
+and an RTX 4070 SUPER. CMake fetches and verifies the published
+[simd_mc_sobol 0.3.0 headers](https://github.com/bsandham/sobol/releases/tag/v0.3.0).
+Only the CPU translation unit uses them.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 3
 ctest --test-dir build --output-on-failure
-./build/benchmark_scheduling
 ./build/benchmark_sampling
+cmake --install build --prefix "$PWD/build/prefix"
 ```
 
-CMake targets the local GPU by default. For a build machine without a GPU,
-pass the target architecture explicitly, for example `-DCMAKE_CUDA_ARCHITECTURES=89`.
-[CI](.github/workflows/ci.yml) compiles the kernels for SM 80 and checks
-the installed CMake package on a CPU runner. Run CTest on hardware to verify
-the simulation, random streams and reductions.
+[CI](.github/workflows/ci.yml) targets SM 80, checks the Sobol tables against
+the CPU library and builds and runs the installed package smoke test. The
+engine test and benchmark require a GPU. For a consumer, set
+`CMAKE_PREFIX_PATH` to the install prefix, call `find_package(cuda_mc CONFIG REQUIRED)`
+and link `cuda_mc::cuda_mc`. The installed static library includes the CPU
+preparation code.
 
-## Execution
-
-Each warp owns a contiguous range of path IDs. Each lane tracks its path's
-state and age. When paths finish, the warp uses a ballot and population
-counts to rank the vacancies. Each empty lane takes a fresh ID at its rank.
-Survivors stay in their original threads. The scheduler needs no global work
-queue, atomic reservations or state shuffles.
-
-| Schedule | When to try it |
-| --- | --- |
-| `Fixed` | Uniform lifetimes or few early exits. Each thread handles one path. |
-| `Refill<>` | Many early exits. A warp handles 512 paths, checking every eight steps for at least four vacancies. |
-| `Refill<4, 8, 128>` | Smaller launches. Shorter tiles expose more parallelism. |
-| `Refill<1, 1>` | Measure the cost of refilling every vacancy immediately. |
-
-The template arguments are minimum vacancies, steps between refill checks
-and paths per warp. Every transition still checks for termination. Once all
-IDs in a tile have been assigned, the warp drains without further refill votes.
-
-The caller supplies two device policies to [`launch`](include/cuda_mc/engine.cuh).
-
-- `process.start(id)` returns fresh, default-constructible, assignable state.
-- `process.step(state, age)` advances a single step and returns true to stop.
-  The first age is zero. A stop on the final transition counts as a stop.
-- `emit(id, state, steps, stopped)` runs once per path. Store results by ID
-  because completion order depends on scheduling.
-
-The policies run in divergent lanes. Avoid collectives that require every
-thread in the warp or block to participate. The launch takes positive path
-and step counts and returns a CUDA launch status. Keep device buffers alive
-until the caller's stream completes and check for asynchronous errors.
-
-For example, this kernel simulates a random walk and saves its final value
-in a caller-provided device array.
+## Usage
 
 ```cpp
 #include <cuda_mc/engine.cuh>
-#include <cuda_mc/normal.cuh>
 
 struct Walk {
-    using Stream = cuda_mc::NormalStream<>;
-    struct State { Stream rng; float x; };
-
-    __device__ State start(unsigned id) const {
-        return {Stream::start(42, id), 0.0f};
+    __device__ float start(unsigned id) const { return 0; }
+    __device__ bool step(float& x, unsigned age, float z) const {
+        x += z;
+        return x < -4;
     }
-
-    __device__ bool step(State& state, unsigned) const {
-        state.x += state.rng.next();
-        return state.x < -4.0f;
+    __device__ float finish(unsigned id, float x, unsigned steps, bool stopped) const {
+        return x;
     }
 };
 
-struct Save {
-    float* values;
-    __device__ void operator()(unsigned id, const Walk::State& s, unsigned, bool) const {
-        values[id] = s.x;
-    }
-};
-
-cudaError_t simulate(float* values, int paths, cudaStream_t stream) {
-    return cuda_mc::launch<cuda_mc::Refill<>>(paths, 252, Walk{}, Save{values}, stream);
+void simulate(cuda_mc::Moments* device_result) {
+    cuda_mc::Engine engine(524288, 252, 42);  // capacity, steps, seed
+    engine.launch({0, 524288}, Walk{}, device_result, nullptr);
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess)
+        throw std::runtime_error("Simulation failed");
 }
 ```
 
-## Sampling and statistics
+- `launch({first, count}, process, out, stream)` uses global 32-bit path IDs.
+  The range must fit without wrapping and the count must fit the capacity.
+  Split runs into disjoint ranges to preserve the same draws.
+- `start` returns default-constructible, assignable state. Age starts at zero.
+  A true return from `step` stops immediately, even on the last step.
+  Callbacks can run in divergent lanes.
+- The engine allocates once. Reuse it for serial launches on the same stream.
+  Keep the engine and output alive until the stream finishes. Check stream
+  errors. Invalid inputs throw `std::invalid_argument` and CUDA failures throw
+  `std::runtime_error` when detected by the engine.
+- The output holds `count`, `mean` and `m2` (sum of squared deviations).
+  For uncertainty estimates, use independently seeded runs. Paths within
+  one Sobol net are dependent.
 
-`NormalStream<>` defaults to `Sobol<8>`. Logical groups of eight paths share a
-digital shift for each pair of draws. Group width is independent of warp size.
-`Sobol<N>` accepts powers of two from 1 through 32. This uses the first two
-Sobol dimensions with a new shift for each pair. It does not construct a
-single high-dimensional Sobol net for the entire path.
+## How it works
 
-Include `<cuda_mc/philox.cuh>` and use `NormalStream<cuda_mc::Philox>` for
-cuRAND Philox4x32-10. Both sources support `start(seed, id, first_pair)`.
-Each stream keeps its spare Box–Muller draw in the path state. For a given
-source, seed and path ID, the draw sequence is independent of refill order.
-Passing a path count to `launch` starts IDs at zero. To split a simulation
-across launches, pass `PathRange{first, count}` as the first argument.
-For example, these launches write to disjoint sections of the same buffer.
+The CPU prepares a linearly scrambled and digitally shifted `PathNet`.
+Probing zero and each single-bit index gives the shift and 32 contributions
+needed to reconstruct any point. The CPU groups these into four byte lookups.
+Each lookup packs two dimensions. The GPU combines the four entries with XOR
+and uses Box–Muller to generate two adjacent steps. This uses 8 KiB per pair
+of steps, up to 1,000 steps. An odd horizon discards the final spare draw.
 
-```cpp
-using Schedule = cuda_mc::Refill<>;
-auto a = cuda_mc::launch<Schedule>({0, 515}, 252, Walk{}, Save{values}, stream);
-auto b = cuda_mc::launch<Schedule>({515, 485}, 252, Walk{}, Save{values}, stream);
-```
+Each warp owns 128 paths. Every eight steps it ranks vacancies with a ballot
+and population counts. When at least four lanes are free, they take new IDs.
+Survivors keep their state. After the last admission, lanes drain independently.
+Sampling depends only on global ID, step and seed.
 
-Check both return codes. Both `start` and `emit` receive global IDs, including
-when the split falls inside a Sobol group. A chunk-local output must subtract
-`first` before indexing. Work counters always start at index zero per launch.
-Ranges must fit in 32-bit unsigned IDs and counts must be positive `int` values.
+Each lane accumulates Welford statistics across refills. CUB merges one
+summary per warp into the result. Splitting a run can change rounding in the
+reduction.
 
-### Choosing a reduction
+## Benchmark
 
-[`reduce_moments`](include/cuda_mc/moments.cuh) combines terminal samples
-into a count, mean and centred sum of squares using FP64 Chan merges.
-Use this when you need individual samples or a fixed reduction order across
-scheduling strategies on the same hardware.
-
-For aggregate statistics only, [`launch_moments`](include/cuda_mc/fused.cuh)
-accepts a scalar projection in place of the emitter. It updates FP64 Welford
-statistics per thread, writes one summary per warp and combines the summaries
-with CUB. The memory saving depends on the tile size. Extra registers and
-FP64 work can affect performance. Changing the schedule changes the reduction
-order, so small rounding differences are expected.
-
-```cpp
-#include <cuda_mc/fused.cuh>
-
-struct Terminal {
-    __device__ float operator()(unsigned, const Walk::State& s, unsigned, bool) const {
-        return s.x;
-    }
-};
-
-cudaError_t aggregate(cuda_mc::Moments* result, void* scratch, std::size_t& bytes,
-                      cudaStream_t stream) {
-    return cuda_mc::launch_moments<cuda_mc::Refill<>>(
-        {0, 500000}, 252, Walk{}, Terminal{}, result, scratch, bytes, stream);
-}
-```
-
-For both reductions, first call with null scratch and a zero-initialised byte
-count to query the required size. Allocate that many bytes with `cudaMalloc`
-and call again with the scratch buffer and its capacity. Supply a separate
-device output for one `Moments` record. Reuse scratch after prior work
-completes or in the same stream. Query again if the schedule or size changes.
-
-Samples in a shifted group are dependent. Estimate uncertainty from
-independently randomised runs.
-
-## Benchmarks
-
-- [Scheduling](benchmarks/scheduling.cu) checks every path's final bits and
-  step count against a dedicated CUDA loop before timing. The optional
-  `issued` buffer holds `warp_count<Schedule>(paths)` 64-bit counters.
-  Utilisation measures live steps divided by issued lane-steps. The timed
-  kernels omit diagnostics and reduction.
-- [Sampling](benchmarks/sampling.cu) holds scheduling fixed and compares
-  Sobol groups of 8 and 32 with Philox over 101 seeds. It checks the mean,
-  centred sum of squares and path count for both reductions on every run.
-  It alternates their timing order and reports temporary storage, GPU time
-  including reduction, across-seed standard deviation and RMSE. For a
-  centred unit-variance random walk stopped at step T, the expected value
-  of `(X_T² − T) / 252` is zero. This gives the experiment a known target.
-
-### Reduction results
-
-The sampling benchmark used 524,288 paths, a 252-step horizon, `Sobol<8>`
-and `Refill<4, 8, 512>` on an RTX 4070 SUPER (CUDA 12.8.93, SM 89, Release).
-Temporary device storage fell from 2,137,855 to 58,623 bytes when the
-simulation emitted one summary per warp. The table shows the median and
-range of three run medians in milliseconds. Each run used 101 seeds after
-three warm-ups. CUDA events cover simulation and reduction. Allocation and
-the result transfer are excluded.
-
-| Walk floor | Indexed ms | Fused ms |
-| ---: | ---: | ---: |
-| −0.5 | 0.256 [0.255–0.280] | 0.185 [0.184–0.202] |
-| −4 | 0.420 [0.420–0.422] | 0.419 [0.419–0.420] |
-| −1000 | 0.697 [0.696–0.698] | 0.600 [0.600–0.601] |
-
-The middle workload saved memory with little change in runtime. Measure
-both reductions with the intended path state and schedule.
-
-## Install
-
-```sh
-cmake --install build --prefix "$PWD/build/install"
-```
-
-Point a CUDA-enabled CMake project at the install prefix with
-`CMAKE_PREFIX_PATH`. Set its target GPU architecture to SM 80 or newer.
-
-```cmake
-find_package(cuda_mc CONFIG REQUIRED)
-target_link_libraries(my_simulation PRIVATE cuda_mc::cuda_mc)
-```
+[The benchmark](benchmarks/sampling.cu) uses 524,288 paths, 252 steps and
+101 seeds after three warm-ups. It measures construction including the
+table upload separately from simulation and reduction. GPU timings exclude
+the final result transfer. The error metric is the RMSE of the estimated
+mean of `(X_T² − T) / 252` against zero for a stopped Gaussian walk.
 
 Distributed under the [MIT licence](LICENSE).
