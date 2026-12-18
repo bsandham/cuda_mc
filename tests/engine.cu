@@ -231,7 +231,73 @@ void test_batch() {
     } catch (const std::invalid_argument&) {}
 }
 
+struct Paired {
+    __device__ float start(unsigned) const { return 0; }
+    __device__ bool step(float& x, unsigned, float z) const { return (x += z) < -3; }
+    __device__ cuda::std::array<double, 2> finish(unsigned, float x, unsigned age, bool) const {
+        return {x, double(age)};
+    }
+};
+
+struct Scalar : Paired {
+    __device__ float finish(unsigned, float x, unsigned, bool) const { return x; }
+};
+
+void test_replicas() {
+    const std::vector<std::uint64_t> seeds{seed, 0, ~0ULL, seed};
+    constexpr unsigned width = 2;
+    Buffer<gpu::Moments> grouped(width * seeds.size()), one(width);
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    // An odd number of pairs forces padding between seed tables.
+    auto engine = gpu::Engine::replicated(32769, 65, seeds, width);
+    for (int n : {31, 128, 129, 4096, 32769}) {
+        const gpu::PathRange range{~0u - unsigned(n - 1), n};
+        for (bool bridge : {false, true}) {
+            auto run = [&](gpu::Engine& e, gpu::Moments* out) {
+                if (bridge) e.launch_bridge<width>(range, Paired{}, out, stream);
+                else e.launch_batch<width>(range, Paired{}, out, stream);
+            };
+            run(engine, grouped.data);
+            check(cudaStreamSynchronize(stream));
+            for (unsigned r = 0; r < seeds.size(); ++r) {
+                gpu::Engine single(n, 65, seeds[r], width);
+                run(single, one.data);
+                check(cudaStreamSynchronize(stream));
+                for (unsigned k = 0; k < width; ++k) {
+                    const auto a = grouped[r * width + k], b = one[k];
+                    REQUIRE(a.count == unsigned(n) && a.count == b.count);
+                    REQUIRE(std::abs(a.mean - b.mean) < 1.e-10);
+                    REQUIRE(std::abs(a.m2 - b.m2) <= 1.e-10 * std::max(1., b.m2));
+                }
+            }
+            REQUIRE(grouped[0].mean != grouped[width].mean);
+        }
+    }
+    // Reuse a portfolio workspace for one result per seed on the refill path.
+    engine.launch({0, 32769}, Scalar{}, grouped.data, stream);
+    check(cudaStreamSynchronize(stream));
+    for (unsigned r = 0; r < seeds.size(); ++r) {
+        gpu::Engine single(32769, 65, seeds[r]);
+        single.launch({0, 32769}, Scalar{}, one.data, stream);
+        check(cudaStreamSynchronize(stream));
+        REQUIRE(grouped[r].count == 32769);
+        REQUIRE(std::abs(grouped[r].mean - one[0].mean) < 1.e-10);
+        REQUIRE(std::abs(grouped[r].m2 - one[0].m2) < 1.e-10 * one[0].m2);
+    }
+    check(cudaStreamDestroy(stream));
+    try {
+        gpu::Engine::replicated(1, 1, {});
+        REQUIRE(false);
+    } catch (const std::invalid_argument&) {}
+    try {
+        gpu::Engine::replicated(std::numeric_limits<int>::max(), 1, seeds, 32);
+        REQUIRE(false);
+    } catch (const std::invalid_argument&) {}
+}
+
 int main() {
+    test_replicas();
     test_samples();
     test_batch();
     for (int steps : {1, 2, 17, 65, 252, 1000})

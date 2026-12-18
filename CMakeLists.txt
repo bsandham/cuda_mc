@@ -34,6 +34,8 @@ add_executable(benchmark_portfolio benchmarks/portfolio.cu)
 target_link_libraries(benchmark_portfolio PRIVATE cuda_mc)
 add_executable(benchmark_sweep benchmarks/sweep.cu)
 target_link_libraries(benchmark_sweep PRIVATE cuda_mc)
+add_executable(benchmark_replicates benchmarks/replicates.cu)
+target_link_libraries(benchmark_replicates PRIVATE cuda_mc)
 
 install(TARGETS cuda_mc EXPORT cuda_mcTargets)
 install(DIRECTORY include/cuda_mc DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

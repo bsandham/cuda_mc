@@ -23,6 +23,8 @@ ctest --test-dir build --output-on-failure
 ./build/benchmark_sampling
 ./build/benchmark_sampling --validation
 ./build/benchmark_portfolio
+./build/benchmark_sweep
+./build/benchmark_replicates
 cmake --install build --prefix "$PWD/build/prefix"
 ```
 
@@ -105,6 +107,33 @@ reproducibility within the chosen mode. The first draw fixes the terminal
 sum. Subsequent draws generate conditional increments in time order.
 The model still sees one increment per step and the same stopping rules.
 Measure error across independent seeds for your payoff before choosing it.
+
+## Replicated runs
+
+Use `Engine::replicated(capacity, steps, seeds, outputs)` to run the
+same process on several scrambled nets. The fourth argument defaults
+to one. For example, given the scalar `Walk` above and a device array
+`out` containing at least three `Moments` objects, use
+
+```cpp
+void simulate_seeds(cuda_mc::Moments* out) {
+    auto engine = cuda_mc::Engine::replicated(4096, 252, {11, 23, 47});
+    engine.launch_bridge({0, 4096}, Walk{}, out, nullptr);
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess)
+        throw std::runtime_error("Simulation failed");
+}
+```
+
+Allocate **seeds.size() × N** device results for a launch with N
+outputs. Result `r * N + k` corresponds to seed r and payoff k.
+All grid rows have the same path IDs. Callbacks that write per-path
+data must separate those writes by `blockIdx.y`, the zero-based seed
+index. Keep the engine and results alive until the stream finishes.
+
+Use independent scrambles to estimate uncertainty from the replicate
+means. Repeated seeds repeat the same net. Each seed needs a separate
+expanded table and partials. The grid supports 1–65,535 seeds subject
+to available memory and signed 32-bit segment offsets.
 
 ## How it works
 

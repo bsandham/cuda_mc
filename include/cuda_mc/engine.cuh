@@ -8,8 +8,10 @@
 #include <thrust/iterator/transform_iterator.h>
 #include <cub/warp/warp_reduce.cuh>
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace cuda_mc {
 
@@ -97,6 +99,9 @@ constexpr unsigned threads = 128;
 template<int N, bool Wide, bool BlockSummary, class Process>
 __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
                          Process process, Moments* partials, int stride) {
+    // Each grid row uses a different scrambled net over the same IDs.
+    table += std::size_t(blockIdx.y) * ((steps + 3) / 4);
+    partials += std::size_t(blockIdx.y) * N * stride;
     const unsigned warp = (blockIdx.x * threads + threadIdx.x) / 32;
     const unsigned per_warp = BlockSummary ? 32 : max_tile;
     const unsigned offset = warp * per_warp;
@@ -185,7 +190,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
 } // namespace detail
 
 class Engine {
-    int capacity_, outputs_;
+    int capacity_, outputs_, replicas_;
     unsigned steps_;
     std::unique_ptr<detail::Quad, decltype(&cudaFree)> table_{nullptr, cudaFree};
     float2* bridge_;
@@ -199,38 +204,60 @@ class Engine {
         return 1 + (count - 1) / detail::threads;
     }
 
-public:
-    Engine(int capacity, int steps, std::uint64_t seed, int outputs = 1)
-        : capacity_(capacity), outputs_(outputs), steps_(steps) {
+    Engine(int capacity, int steps, const std::uint64_t* seeds, int replicas, int outputs)
+        : capacity_(capacity), outputs_(outputs), replicas_(replicas), steps_(steps) {
         if (outputs < 1 || outputs > 32) throw std::invalid_argument("Outputs must be in [1, 32]");
         if (capacity < 1) throw std::invalid_argument("Positive path capacity required");
-        const auto host = detail::prepare(steps, seed);
+        const int slots = summaries(capacity);
+        const int segments = outputs * replicas;
+        // The CUB segment offsets are signed 32-bit indices.
+        if (slots > std::numeric_limits<int>::max() / segments)
+            throw std::invalid_argument("Too many partial summaries");
+
+        auto host = detail::prepare(steps, seeds[0]);
         const auto quads = (host.size() + 1) / 2;
-        const auto size = quads * sizeof(detail::Quad);
+        host.reserve(host.size() * replicas);
+        for (int r = 1; r < replicas; ++r) {
+            const auto basis = detail::prepare(steps, seeds[r]);
+            host.insert(host.end(), basis.begin(), basis.end());
+        }
+        const auto size = quads * replicas * sizeof(detail::Quad);
         const auto weights = (steps * sizeof(float2) + 255) & ~std::size_t(255);
         const auto upload = host.size() * sizeof(detail::Basis);
-        const int slots = summaries(capacity);
-        const auto prefix = (sizeof(Moments) * outputs * slots + 255) & ~std::size_t(255);
+        const auto prefix = (sizeof(Moments) * segments * slots + 255) & ~std::size_t(255);
         Moments* unused = nullptr;
         detail::check(cub::DeviceReduce::Reduce(nullptr, bytes_, unused, unused,
                                                 slots, detail::Merge<>{}, Moments{}));
-        if (outputs > 1) {
+        if (segments > 1) {
             std::size_t bytes = 0;
-            detail::check(detail::reduce_batch(nullptr, bytes, unused, unused, slots, outputs, nullptr));
+            detail::check(detail::reduce_batch(nullptr, bytes, unused, unused, slots, segments, nullptr));
             bytes_ = std::max(bytes_, bytes);
         }
         detail::Quad* data;
         detail::check(cudaMalloc(&data, size + weights + std::max(prefix + bytes_, upload)));
         table_.reset(data);
-        bridge_ = reinterpret_cast<float2*>(data + quads);
+        bridge_ = reinterpret_cast<float2*>(data + quads * replicas);
         partials_ = reinterpret_cast<Moments*>(reinterpret_cast<unsigned char*>(bridge_) + weights);
         scratch_ = reinterpret_cast<unsigned char*>(partials_) + prefix;
         // Reuse the reduction workspace for the short-lived upload.
         auto* basis = reinterpret_cast<detail::Basis*>(partials_);
         detail::check(cudaMemcpy(basis, host.data(), upload, cudaMemcpyHostToDevice));
-        detail::expand<<<4 * quads, 256>>>(basis, steps_, data, bridge_);
+        detail::expand<<<dim3(4 * quads, replicas), 256>>>(basis, steps_, data, bridge_);
         detail::check(cudaGetLastError());
         detail::check(cudaStreamSynchronize(nullptr));
+    }
+
+public:
+    Engine(int capacity, int steps, std::uint64_t seed, int outputs = 1)
+        : Engine(capacity, steps, &seed, 1, outputs) {}
+
+    // Results are seed-major. Supply seeds.size() * N device Moments for
+    // every launch. Callbacks see the same ID range in every grid row.
+    static Engine replicated(int capacity, int steps, const std::vector<std::uint64_t>& seeds,
+                             int outputs = 1) {
+        if (seeds.empty() || seeds.size() > 65535)
+            throw std::invalid_argument("Seed count must fit the CUDA grid y dimension");
+        return Engine(capacity, steps, seeds.data(), int(seeds.size()), outputs);
     }
 
     // The engine owns one workspace. Serialise launches that share it.
@@ -245,7 +272,7 @@ public:
         launch_batch<N>(range, detail::Bridge<Process>{process, bridge_}, out, stream);
     }
 
-    // For N > 1, finish returns N indexable values and out holds N summaries.
+    // For N > 1, finish returns N indexable values. Store N summaries per seed.
     template<int N, class Process>
     void launch_batch(PathRange range, Process process, Moments* out, cudaStream_t stream) {
         static_assert(N >= 1 && N <= 32);
@@ -271,11 +298,11 @@ public:
                                n, stream);
         }
         auto bytes = bytes_;
-        if constexpr (N == 1)
+        if (N * replicas_ == 1)
             detail::check(cub::DeviceReduce::Reduce(scratch_, bytes, partials_, out, n,
                                                     detail::Merge<>{}, Moments{}, stream));
         else
-            detail::check(detail::reduce_batch(scratch_, bytes, partials_, out, n, N, stream));
+            detail::check(detail::reduce_batch(scratch_, bytes, partials_, out, n, N * replicas_, stream));
     }
 
 private:
@@ -284,11 +311,12 @@ private:
                   int stride, cudaStream_t stream) {
         // Only row zero contains the shift, so row three contributes
         // zero if every path ID fits in three bytes.
+        const dim3 grid(blocks, replicas_);
         if (range.first + unsigned(range.count - 1) < (1u << 24))
-            detail::simulate<N, false, BlockSummary><<<blocks, detail::threads, 0, stream>>>(
+            detail::simulate<N, false, BlockSummary><<<grid, detail::threads, 0, stream>>>(
                 range, steps_, table_.get(), process, dest, stride);
         else
-            detail::simulate<N, true, BlockSummary><<<blocks, detail::threads, 0, stream>>>(
+            detail::simulate<N, true, BlockSummary><<<grid, detail::threads, 0, stream>>>(
                 range, steps_, table_.get(), process, dest, stride);
         detail::check(cudaGetLastError());
     }
