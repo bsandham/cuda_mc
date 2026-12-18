@@ -1,4 +1,5 @@
 #include <cuda_mc/engine.cuh>
+#include <cuda/std/array>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -23,16 +24,43 @@ struct Buffer {
     T& operator[](unsigned i) { return data[i]; }
 };
 
-__global__ void sample(const gpu::detail::Pair* table, uint2* words, float2* normals) {
+// Independent scalar reconstruction from the CPU basis.
+uint2 reference(const gpu::detail::Basis& basis, unsigned id) {
+    auto bits = basis.shift;
+    for (int b = 0; b < 32; ++b)
+        if (id & (1u << b)) bits ^= basis.delta[b];
+    return {unsigned(bits), unsigned(bits >> 32)};
+}
+
+__global__ void sample(const gpu::detail::Quad* table, uint2* words, float2* normals) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    words[i] = gpu::detail::words(table[i % 500], i * 0x9e3779b9u);
+    const unsigned id = i * 0x9e3779b9u;
+    const auto w = gpu::detail::words<true>(table[(i % 500) / 2], id);
+    words[i] = i % 2 ? uint2{w.z, w.w} : uint2{w.x, w.y};
     normals[i] = gpu::detail::normal_pair(words[i]);
 }
 
+// Sweep every radius cell against the original CUDA math path.
+__global__ void check_radii(unsigned* mismatches) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float u = i * 0x1p-23f + 0x1p-24f;
+    const float d = 1.0f - u;
+    const float radius = sqrtf(d < 0x1p-9f ? d * (2.0f + d) : -2.0f * __logf(u));
+    if (radius != gpu::detail::normal_radius(u)) atomicAdd(mismatches, 1u);
+}
+
 void test_samples() {
+    Buffer<unsigned> mismatches(1);
+    mismatches[0] = 0;
+    check_radii<<<(1 << 23) / 128, 128>>>(mismatches.data);
+    check(cudaDeviceSynchronize());
+    REQUIRE(mismatches[0] == 0);
+
     const auto host = gpu::detail::prepare(1000, seed);
-    Buffer<gpu::detail::Pair> table(500);
-    std::copy(host.begin(), host.end(), table.data);
+    Buffer<gpu::detail::Basis> basis(500);
+    Buffer<gpu::detail::Quad> table(250);
+    std::copy(host.begin(), host.end(), basis.data);
+    gpu::detail::expand<<<1000, 256>>>(basis.data, 500, table.data);
     constexpr unsigned draws = 1 << 18;
     Buffer<uint2> words(draws);
     Buffer<float2> normals(draws);
@@ -40,10 +68,8 @@ void test_samples() {
     check(cudaDeviceSynchronize());
     for (unsigned i = 0; i < draws; ++i) {
         const unsigned id = i * 0x9e3779b9u;
-        std::uint64_t expected = 0;
-        for (unsigned b = 0; b < 4; ++b)
-            expected ^= host[i % 500].words[b][(id >> (8 * b)) & 255];
-        REQUIRE(words[i].x == unsigned(expected) && words[i].y == expected >> 32);
+        const auto expected = reference(host[i % 500], id);
+        REQUIRE(words[i].x == expected.x && words[i].y == expected.y);
         const double u = ((words[i].x >> 9) + 0.5) * 0x1p-23;
         const double v = ((words[i].y >> 9) + 0.5) * 0x1p-23;
         const double r = std::sqrt(-2 * std::log(u));
@@ -83,7 +109,7 @@ struct Walk {
     }
 };
 
-void test_paths(int n, int horizon, unsigned first) {
+void test_paths(int n, int horizon, unsigned first, bool bridge = false) {
     gpu::Engine engine(n, horizon, seed);
     Buffer<Record> records(n), split(n);
     Buffer<gpu::Moments> out(2);
@@ -91,12 +117,16 @@ void test_paths(int n, int horizon, unsigned first) {
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     check(cudaMemsetAsync(records.data, 0, n * sizeof(Record), stream));
     check(cudaMemsetAsync(split.data, 0, n * sizeof(Record), stream));
-    engine.launch({first, n}, Walk{first, records.data}, out.data, stream);
+    auto run = [&](gpu::PathRange range, Walk process, gpu::Moments* result) {
+        if (bridge) engine.launch_bridge(range, process, result, stream);
+        else engine.launch(range, process, result, stream);
+    };
+    run({first, n}, Walk{first, records.data}, out.data);
     // Split out of order so the same IDs occupy different lanes and refill rounds.
     const int cut = n / 3;
     const Walk walk{first, split.data};
-    engine.launch({first + cut, n - cut}, walk, out.data + 1, stream);
-    if (cut) engine.launch({first, cut}, walk, out.data + 1, stream);
+    run({first + cut, n - cut}, walk, out.data + 1);
+    if (cut) run({first, cut}, walk, out.data + 1);
     check(cudaStreamSynchronize(stream));
     check(cudaStreamDestroy(stream));
 
@@ -111,12 +141,25 @@ void test_paths(int n, int horizon, unsigned first) {
         REQUIRE(records[i].sum == split[i].sum && std::isfinite(records[i].sum));
         if (i < 256) {
             double walk_sum = 0;
-            for (unsigned j = 0; j < steps; j += 2) {
-                const auto w = gpu::detail::words(table[j / 2], id);
+            auto normal = [&](unsigned j) {
+                const auto w = reference(table[j / 2], id);
                 const double r = std::sqrt(-2 * std::log(((w.x >> 9) + 0.5) * 0x1p-23));
                 const double a = 6.283185307179586 * ((w.y >> 9) + 0.5) * 0x1p-23;
-                walk_sum += r * std::cos(a);
-                if (j + 1 < steps) walk_sum += r * std::sin(a);
+                return r * (j % 2 ? std::sin(a) : std::cos(a));
+            };
+            // Conditional levels computed in double, independently of the
+            // GPU's running residual. Check stopped prefixes as well as X_T.
+            if (bridge) {
+                const double endpoint = std::sqrt(double(horizon)) * normal(0);
+                for (unsigned j = 1; j <= steps; ++j) {
+                    if (j == unsigned(horizon)) walk_sum = endpoint;
+                    else {
+                        const double m = horizon - j + 1;
+                        walk_sum += (endpoint - walk_sum) / m + std::sqrt(1 - 1 / m) * normal(j);
+                    }
+                }
+            } else {
+                for (unsigned j = 0; j < steps; ++j) walk_sum += normal(j);
             }
             REQUIRE(std::abs(records[i].sum - walk_sum) < 3.e-6 * steps);
         }
@@ -136,10 +179,64 @@ void test_paths(int n, int horizon, unsigned first) {
     }
 }
 
+struct Multiple {
+    __device__ unsigned start(unsigned id) const { return id; }
+    __device__ bool step(unsigned& id, unsigned age, float) const {
+        return age + 1 == lifetime(id);
+    }
+    __device__ cuda::std::array<double, 3> finish(unsigned id, unsigned state, unsigned age,
+                                                   bool stopped) const {
+        return {1.e9 + id % 7, double(age), double(stopped && id == state)};
+    }
+};
+
+void test_batch() {
+    constexpr int horizon = 65;
+    gpu::Engine engine(32769, horizon, seed, 3);
+    Buffer<gpu::Moments> out(3);
+    for (int n : {1, 31, 32, 33, 159, 32769}) {
+        const unsigned first = ~0u - (n - 1);
+        engine.launch_batch<3>({first, n}, Multiple{}, out.data, nullptr);
+        check(cudaDeviceSynchronize());
+        double sums[3]{}, squares[3]{};
+        for (int i = 0; i < n; ++i) {
+            const unsigned id = first + i, stop = lifetime(id);
+            const double x[] = {double(id % 7), double(std::min(stop, unsigned(horizon))),
+                                double(stop <= horizon)};
+            for (int k = 0; k < 3; ++k) {
+                sums[k] += x[k];
+                squares[k] += x[k] * x[k];
+            }
+        }
+        for (int k = 0; k < 3; ++k) {
+            const double mean = (k == 0 ? 1.e9 : 0) + sums[k] / n;
+            REQUIRE(out[k].count == unsigned(n));
+            REQUIRE(std::abs(out[k].mean - mean) < 1.e-6);
+            REQUIRE(std::abs(out[k].m2 - (squares[k] - sums[k] * sums[k] / n)) < 1.e-6 * n);
+        }
+    }
+    engine.launch_bridge<3>({0, 329}, Multiple{}, out.data, nullptr);
+    check(cudaDeviceSynchronize());
+    for (int k = 0; k < 3; ++k) REQUIRE(out[k].count == 329);
+    gpu::Engine scalar(1, 1, seed);
+    try {
+        scalar.launch_batch<3>({0, 1}, Multiple{}, out.data, nullptr);
+        REQUIRE(false);
+    } catch (const std::invalid_argument&) {}
+}
+
 int main() {
     test_samples();
+    test_batch();
+    for (int steps : {1, 2, 17, 65, 252, 1000})
+        test_paths(24576, steps, (1u << 24) - 16384, true);
+    test_paths(24576, 65, 0);
+    test_paths(24576, 252, 0);
+    test_paths(16385, 129, 0);
     for (int n : {1, 31, 32, 33, 127, 128, 129, 4099, 100003})
         test_paths(n, 65, ~0u - unsigned(n - 1));
+    for (int steps : {1, 2, 3, 4, 7, 8, 9, 15, 17, 31, 32, 33, 252, 999})
+        test_paths(515, steps, (1u << 24) - 300);
     test_paths(2051, 1, 0);
     test_paths(2051, 16, 0);
     test_paths(2051, 1000, 0);

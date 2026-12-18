@@ -1,13 +1,17 @@
 # cuda_mc
 
-A CUDA Monte Carlo engine with one execution path. Each step consumes one
-standard normal draw. Each completed path contributes one scalar to FP64
-statistics.
+A CUDA Monte Carlo engine for stopped Gaussian paths. A scalar launch
+estimates one payoff. A batch estimates several payoffs on the same paths.
+Both accumulate FP64 statistics. An optional sequential Brownian bridge
+can reduce the number of paths needed for a given error target.
+
+See the [optimisation review](benchmarks/review.md) for measurements,
+accuracy checks and workload limitations.
 
 ## Build
 
 Use CMake 3.25+, a C++23 compiler with `<experimental/simd>` and a CUDA
-toolkit that supports C++17 and CUB. Tested with GCC 13 and 14, CUDA 12.8
+toolkit that supports C++17, CUB and Thrust. Tested with GCC 13 and 14, CUDA 12.8
 and an RTX 4070 SUPER. CMake fetches and verifies the published
 [simd_mc_sobol 0.3.0 headers](https://github.com/bsandham/sobol/releases/tag/v0.3.0).
 Only the CPU translation unit uses them.
@@ -17,12 +21,14 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 3
 ctest --test-dir build --output-on-failure
 ./build/benchmark_sampling
+./build/benchmark_sampling --validation
+./build/benchmark_portfolio
 cmake --install build --prefix "$PWD/build/prefix"
 ```
 
 [CI](.github/workflows/ci.yml) targets SM 80, checks the Sobol tables against
 the CPU library and builds and runs the installed package smoke test. The
-engine test and benchmark require a GPU. For a consumer, set
+engine test and benchmarks require a GPU. For a consumer, set
 `CMAKE_PREFIX_PATH` to the install prefix, call `find_package(cuda_mc CONFIG REQUIRED)`
 and link `cuda_mc::cuda_mc`. The installed static library includes the CPU
 preparation code.
@@ -65,30 +71,71 @@ void simulate(cuda_mc::Moments* device_result) {
   For uncertainty estimates, use independently seeded runs. Paths within
   one Sobol net are dependent.
 
+## Shared paths and Brownian bridges
+
+Use a batch when every payoff uses the same path dynamics and stopping
+rule. For example, several strikes can share a running sum and barrier.
+Reserve up to 32 outputs with the fourth constructor argument. For
+`N > 1`, return an indexable collection of N scalars from `finish` and
+provide device storage for N consecutive `Moments`. Each output holds
+its own marginal statistics. The estimates are correlated.
+
+```cpp
+#include <cuda/std/array>
+
+struct TwoPayoffs : Walk {
+    __device__ cuda::std::array<float, 2>
+    finish(unsigned, float x, unsigned, bool stopped) const {
+        return {x, stopped ? 1.f : 0.f};
+    }
+};
+
+void simulate_both(cuda_mc::Moments* two_results) {
+    cuda_mc::Engine engine(524288, 252, 42, 2);
+    engine.launch_batch<2>({0, 524288}, TwoPayoffs{}, two_results, nullptr);
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess)
+        throw std::runtime_error("Simulation failed");
+}
+```
+
+To try endpoint conditioning, replace `launch` with `launch_bridge` or
+`launch_batch<N>` with `launch_bridge<N>`. This changes the Gaussian
+sequence for a given ID, seed and horizon. It preserves split-range
+reproducibility within the chosen mode. The first draw fixes the terminal
+sum. Subsequent draws generate conditional increments in time order.
+The model still sees one increment per step and the same stopping rules.
+Measure error across independent seeds for your payoff before choosing it.
+
 ## How it works
 
-The CPU prepares a linearly scrambled and digitally shifted `PathNet`.
-Probing zero and each single-bit index gives the shift and 32 contributions
-needed to reconstruct any point. The CPU groups these into four byte lookups.
-Each lookup packs two dimensions. The GPU combines the four entries with XOR
-and uses Box–Muller to generate two adjacent steps. This uses 8 KiB per pair
-of steps, up to 1,000 steps. An odd horizon discards the final spare draw.
+The CPU probes the zero and 32 single-bit indices of a linearly scrambled,
+digitally shifted PathNet. The GPU expands this basis into four byte
+lookups, each packing four dimensions. Every group of four steps uses
+16 KiB of device storage. The maximum horizon is 1,000. Path IDs below
+2²⁴ need only three lookups when the entire range fits. The kernel computes
+four Box–Muller pairs together for each complete eight-step group.
+Unused draws never reach the callbacks.
 
-Each warp owns 128 paths. Every eight steps it ranks vacancies with a ballot
-and population counts. When at least four lanes are free, they take new IDs.
-Survivors keep their state. After the last admission, lanes drain independently.
-Sampling depends only on global ID, step and seed.
+For scalar launches above 16,384 paths, each warp owns up to 128 paths.
+Every 64 steps a ballot identifies free lanes. When at least four are
+free, they take new IDs. Survivors keep their state. After the last
+admission lanes drain independently. Smaller launches and batches use
+one path per lane. Scalar launches combine Welford summaries with CUB.
+Batches merge within a block and use one segmented reduction across
+outputs. Different reduction trees can change rounding.
 
-Each lane accumulates Welford statistics across refills. CUB merges one
-summary per warp into the result. Splitting a run can change rounding in the
-reduction.
+## Benchmarks
 
-## Benchmark
+[Sampling](benchmarks/sampling.cu) measures a stopped Gaussian walk over
+524,288 paths and 252 steps. [Portfolio](benchmarks/portfolio.cu) compares
+eight separate launches with a shared batch of down-and-out Asian calls.
+Both run three warm-ups and 101 measured seeds. GPU time includes
+simulation and reduction. Wall time starts before engine construction
+and ends after copying the results to the host.
 
-[The benchmark](benchmarks/sampling.cu) uses 524,288 paths, 252 steps and
-101 seeds after three warm-ups. It measures construction including the
-table upload separately from simulation and reduction. GPU timings exclude
-the final result transfer. The error metric is the RMSE of the estimated
-mean of `(X_T² − T) / 252` against zero for a stopped Gaussian walk.
+From a checkout containing the original revision, run
+`benchmarks/compare.sh -G Ninja` for the full comparison. It creates a
+separate ignored build directory and records the pilot and five runs.
+See the [review](benchmarks/review.md) for the protocol.
 
 Distributed under the [MIT licence](LICENSE).

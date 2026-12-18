@@ -1,8 +1,13 @@
 #pragma once
 
-#include "sobol.hpp"
+#include "sampling.cuh"
+#include "bridge.cuh"
 #include <cub/device/device_reduce.cuh>
+#include <cub/device/device_segmented_reduce.cuh>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include <cub/warp/warp_reduce.cuh>
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
 
@@ -33,71 +38,89 @@ struct Merge {
     }
 };
 
+struct Segment {
+    int stride;
+    __host__ __device__ int operator()(int i) const { return i * stride; }
+};
+
+inline cudaError_t reduce_batch(void* temp, std::size_t& bytes, Moments* in, Moments* out,
+                                int n, int outputs, cudaStream_t stream) {
+    // One contiguous segment per output. Generate offsets without an
+    // allocation or a device copy, even for a short final launch.
+    auto starts = thrust::make_transform_iterator(thrust::make_counting_iterator(0), Segment{n});
+    return cub::DeviceSegmentedReduce::Reduce(temp, bytes, in, out, outputs, starts, starts + 1,
+                                               Merge{}, Moments{}, stream);
+}
+
 inline void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
-__host__ __device__ inline uint2 words(const Pair& pair, unsigned id) {
-    const auto& row = pair.words;
-    const auto bits = row[0][id & 255] ^ row[1][(id >> 8) & 255]
-                    ^ row[2][(id >> 16) & 255] ^ row[3][id >> 24];
-    return make_uint2(unsigned(bits), unsigned(bits >> 32));
+// Short launches need enough warps to cover the device.
+constexpr int small_range = 1 << 14;
+
+// With several outputs each lane owns one path. This avoids N online
+// accumulators and gives a balanced, division-free merge for full warps.
+__host__ __device__ constexpr unsigned tile(int outputs, int count) {
+    return outputs == 1 && count > small_range ? 128 : 32;
 }
 
-__device__ inline float2 normal_pair(uint2 w) {
-    // Centre the 23-bit cells and fold the phase into [-pi/2, pi/2].
-    const float u = (w.x >> 9) * 0x1p-23f + 0x1p-24f;
-    const int cells = static_cast<int>((w.y >> 8) & 0x007ffffe);
-    const float theta = (0x003fffff - cells) * (6.2831853071795864f * 0x1p-24f);
-    // The hardware log has absolute error near one. Use the first two
-    // terms of -2 log(1-d) there to avoid magnifying it in the square root.
-    const float d = 1.0f - u;
-    const float radius = sqrtf(d < 0x1p-9f ? d * (2.0f + d) : -2.0f * __logf(u));
-    float sine, cosine;
-    __sincosf(theta, &sine, &cosine);
-    const float r = __uint_as_float(__float_as_uint(radius) ^ (w.y & 0x80000000u));
-    // Round before the model update, even when that update can fuse.
-    return {__fmul_rn(r, sine), __fmul_rn(r, cosine)};
+__device__ inline Moments balanced(double value) {
+    // Each stage combines two groups of the same size. The mean weight
+    // is exactly 1/2, and the cross term in M2 is size * delta^2 / 2.
+    double m2 = 0;
+    #pragma unroll
+    for (int size = 1; size < 32; size *= 2) {
+        const double other = __shfl_down_sync(~0u, value, size);
+        const double other_m2 = __shfl_down_sync(~0u, m2, size);
+        const double delta = other - value;
+        value += delta * 0.5;
+        m2 += other_m2 + delta * delta * (0.5 * size);
+    }
+    return {value, m2, 32};
 }
 
-constexpr unsigned tile = 128;
 constexpr unsigned threads = 128;
 
-template<class Process>
-__global__ void simulate(PathRange range, unsigned steps, const Pair* table,
-                         Process process, Moments* partials) {
+template<int N, bool Wide, class Process>
+__global__ void simulate(PathRange range, unsigned steps, const Quad* table,
+                         Process process, Moments* partials, int stride) {
     const unsigned warp = (blockIdx.x * threads + threadIdx.x) / 32;
-    const unsigned offset = warp * tile;
-    if (offset >= unsigned(range.count)) return;
+    const unsigned offset = warp * tile(N, range.count);
+    if (N == 1 && offset >= unsigned(range.count)) return;
     const unsigned lane = threadIdx.x % 32;
-    const unsigned count = min(tile, unsigned(range.count) - offset);
+    const unsigned count = offset < unsigned(range.count)
+        ? min(tile(N, range.count), unsigned(range.count) - offset) : 0;
     const unsigned first = range.first + offset;
     unsigned next = 32, age = 0;
     bool live = lane < count;
     unsigned id = live ? first + lane : first;
     decltype(process.start(id)) state{};
     if (live) state = process.start(id);
-    Moments local{};
+    Moments local[N]{};
 
     for (;;) {
-        // Poll every four pairs, then drain without votes after the final refill.
+        // Poll every 64 steps, then drain without votes after the final refill.
         if (live) {
-            const unsigned end = next < count ? min(age + 8, steps) : steps;
-            while (age < end) {
-                const float2 z = normal_pair(words(table[age / 2], id));
-                bool stopped = process.step(state, age++, z.x);
-                if (!stopped && age < steps) stopped = process.step(state, age++, z.y);
-                if (stopped || age == steps) {
-                    const double value = process.finish(id, state, age, stopped);
-                    const double delta = value - local.mean;
-                    ++local.count;
-                    local.mean += delta / local.count;
-                    local.m2 += delta * (value - local.mean);
-                    live = false;
-                    break;
+            const unsigned end = next < count ? min(age + 64, steps) : steps;
+            const bool stopped = advance<Wide>(table, id, age, end, process, state);
+            if (stopped || age == steps) {
+                const auto values = process.finish(id, state, age, stopped);
+                if constexpr (N == 1) {
+                    auto& m = local[0];
+                    const double value = values;
+                    const double delta = value - m.mean;
+                    ++m.count;
+                    m.mean += delta / m.count;
+                    m.m2 += delta * (value - m.mean);
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < N; ++k) local[k] = {double(values[k]), 0, 1};
                 }
+                live = false;
             }
         }
+        if constexpr (N > 1) break;
         if (next >= count) break;
         const unsigned holes = __ballot_sync(0xffffffffu, !live);
         const unsigned vacancies = __popc(holes);
@@ -116,54 +139,120 @@ __global__ void simulate(PathRange range, unsigned steps, const Pair* table,
 
     using Reduce = cub::WarpReduce<Moments>;
     __shared__ typename Reduce::TempStorage storage[threads / 32];
-    const Moments result = Reduce(storage[threadIdx.x / 32]).Reduce(local, Merge{});
-    if (lane == 0) partials[warp] = result;
+    const unsigned w = threadIdx.x / 32;
+    if constexpr (N == 1) {
+        const Moments result = Reduce(storage[w]).Reduce(local[0], Merge{});
+        if (lane == 0) partials[warp] = result;
+    } else {
+        // Compact the four warp summaries to one per output per block.
+        // Empty warps in the last block must participate in the barrier.
+        __shared__ Moments summaries[threads / 32][N];
+        #pragma unroll
+        for (int k = 0; k < N; ++k) {
+            const Moments result = count == 32 ? balanced(local[k].mean)
+                : Reduce(storage[w]).Reduce(local[k], Merge{});
+            if (lane == 0) summaries[w][k] = result;
+            if (k + 1 < N) __syncwarp();
+        }
+        __syncthreads();
+        const unsigned k = threadIdx.x;
+        if (k < N) {
+            Moments result = summaries[0][k];
+            #pragma unroll
+            for (int j = 1; j < threads / 32; ++j)
+                result = Merge{}(result, summaries[j][k]);
+            partials[std::size_t(k) * stride + blockIdx.x] = result;
+        }
+    }
 }
 
 } // namespace detail
 
 class Engine {
-    int capacity_;
+    int capacity_, outputs_;
     unsigned steps_;
-    std::unique_ptr<detail::Pair, decltype(&cudaFree)> table_{nullptr, cudaFree};
+    std::unique_ptr<detail::Quad, decltype(&cudaFree)> table_{nullptr, cudaFree};
     Moments* partials_;
     void* scratch_;
     std::size_t bytes_ = 0;
 
-    static int warps(int n) { return 1 + (n - 1) / detail::tile; }
+    static int warps(int n, int outputs) { return 1 + (n - 1) / detail::tile(outputs, n); }
 
 public:
-    Engine(int capacity, int steps, std::uint64_t seed) : capacity_(capacity), steps_(steps) {
+    Engine(int capacity, int steps, std::uint64_t seed, int outputs = 1)
+        : capacity_(capacity), outputs_(outputs), steps_(steps) {
+        if (outputs < 1 || outputs > 32) throw std::invalid_argument("Outputs must be in [1, 32]");
         if (capacity < 1) throw std::invalid_argument("Positive path capacity required");
         const auto host = detail::prepare(steps, seed);
-        const auto size = host.size() * sizeof(detail::Pair);
-        const auto prefix = (sizeof(Moments) * warps(capacity) + 255) & ~std::size_t(255);
+        const auto quads = (host.size() + 1) / 2;
+        const auto size = quads * sizeof(detail::Quad);
+        const auto upload = host.size() * sizeof(detail::Basis);
+        // A batch writes one partial per block of 128 paths. A scalar
+        // launch writes one per warp and can need more slots below the cutoff.
+        static_assert(detail::threads == 128);
+        const int slots = std::max(warps(capacity, 1),
+                                   warps(std::min(capacity, detail::small_range), 1));
+        const auto prefix = (sizeof(Moments) * outputs * slots + 255) & ~std::size_t(255);
         Moments* unused = nullptr;
         detail::check(cub::DeviceReduce::Reduce(nullptr, bytes_, unused, unused,
-                                                warps(capacity), detail::Merge{}, Moments{}));
-        detail::Pair* data;
-        detail::check(cudaMalloc(&data, size + prefix + bytes_));
+                                                slots, detail::Merge{}, Moments{}));
+        if (outputs > 1) {
+            std::size_t bytes = 0;
+            detail::check(detail::reduce_batch(nullptr, bytes, unused, unused, slots, outputs, nullptr));
+            bytes_ = std::max(bytes_, bytes);
+        }
+        detail::Quad* data;
+        detail::check(cudaMalloc(&data, size + std::max(prefix + bytes_, upload)));
         table_.reset(data);
-        partials_ = reinterpret_cast<Moments*>(data + host.size());
+        partials_ = reinterpret_cast<Moments*>(data + quads);
         scratch_ = reinterpret_cast<unsigned char*>(partials_) + prefix;
-        detail::check(cudaMemcpy(data, host.data(), size, cudaMemcpyHostToDevice));
+        // Reuse the reduction workspace for the short-lived upload.
+        auto* basis = reinterpret_cast<detail::Basis*>(partials_);
+        detail::check(cudaMemcpy(basis, host.data(), upload, cudaMemcpyHostToDevice));
+        detail::expand<<<4 * quads, 256>>>(basis, unsigned(host.size()), data);
+        detail::check(cudaGetLastError());
         detail::check(cudaStreamSynchronize(nullptr));
     }
 
     // The engine owns one workspace. Serialise launches that share it.
     template<class Process>
     void launch(PathRange range, Process process, Moments* out, cudaStream_t stream) {
+        launch_batch<1>(range, process, out, stream);
+    }
+
+    // Conditioning changes the draw-to-step mapping.
+    template<int N = 1, class Process>
+    void launch_bridge(PathRange range, Process process, Moments* out, cudaStream_t stream) {
+        launch_batch<N>(range, detail::Bridge<Process>{process, steps_}, out, stream);
+    }
+
+    // For N > 1, finish returns N indexable values and out holds N summaries.
+    template<int N, class Process>
+    void launch_batch(PathRange range, Process process, Moments* out, cudaStream_t stream) {
+        static_assert(N >= 1 && N <= 32);
+        if (N > outputs_) throw std::invalid_argument("Insufficient output capacity");
         if (!out || range.count < 1 || range.count > capacity_ ||
             range.first > ~0u - unsigned(range.count - 1))
             throw std::invalid_argument("Invalid output or path range");
-        const int n = warps(range.count);
+        const int num_warps = warps(range.count, N);
         constexpr int per_block = detail::threads / 32;
-        detail::simulate<<<(n + per_block - 1) / per_block, detail::threads, 0, stream>>>(
-            range, steps_, table_.get(), process, partials_);
+        const int blocks = (num_warps + per_block - 1) / per_block;
+        const int n = N == 1 ? num_warps : blocks;
+        // Only row zero contains the shift, so row three contributes
+        // zero if every path ID fits in three bytes.
+        if (range.first + unsigned(range.count - 1) < (1u << 24))
+            detail::simulate<N, false><<<blocks, detail::threads, 0, stream>>>(
+                range, steps_, table_.get(), process, partials_, n);
+        else
+            detail::simulate<N, true><<<blocks, detail::threads, 0, stream>>>(
+                range, steps_, table_.get(), process, partials_, n);
         detail::check(cudaGetLastError());
         auto bytes = bytes_;
-        detail::check(cub::DeviceReduce::Reduce(scratch_, bytes, partials_, out, n,
-                                                detail::Merge{}, Moments{}, stream));
+        if constexpr (N == 1)
+            detail::check(cub::DeviceReduce::Reduce(scratch_, bytes, partials_, out, n,
+                                                    detail::Merge{}, Moments{}, stream));
+        else
+            detail::check(detail::reduce_batch(scratch_, bytes, partials_, out, n, N, stream));
     }
 };
 

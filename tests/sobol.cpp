@@ -1,5 +1,6 @@
 #include <cuda_mc/sobol.hpp>
 #include <sobol/path_net.hpp>
+#include <bit>
 #include <cstdio>
 #include <random>
 
@@ -14,9 +15,10 @@ int main() {
             const unsigned id = i < 256 ? i : i == 256 ? ~0u : random();
             cpu.seek_block(id / sobol::W * sobol::W);
             for (unsigned d = 0; d < 1000; ++d) {
-                const auto& rows = table[d / 2].words;
-                std::uint64_t pair = 0;
-                for (unsigned b = 0; b < 4; ++b) pair ^= rows[b][(id >> (8 * b)) & 255];
+                const auto& basis = table[d / 2];
+                auto pair = basis.shift;
+                for (auto bits = id; bits; bits &= bits - 1)
+                    pair ^= basis.delta[std::countr_zero(bits)];
                 if (unsigned(pair >> (32 * (d % 2))) != cpu.words(d)[id % sobol::W]) {
                     std::fprintf(stderr, "PathNet mismatch at path %u, dimension %u\n", id, d);
                     return 1;
