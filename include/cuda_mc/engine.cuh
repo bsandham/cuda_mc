@@ -26,13 +26,29 @@ struct Moments {
 
 namespace detail {
 
+// A warp never owns more than this many paths, including refills.
+constexpr unsigned max_tile = 128;
+struct Reciprocals {
+    double value[max_tile + 1];
+    constexpr Reciprocals() : value{} {
+        for (unsigned i = 1; i <= max_tile; ++i) value[i] = 1.0 / i;
+    }
+};
+static __device__ const Reciprocals reciprocals{};
+
+template<bool WithinTile = false>
 struct Merge {
     __host__ __device__ Moments operator()(Moments a, Moments b) const {
         if (a.count == 0) return b;
         if (b.count == 0) return a;
         const unsigned count = a.count + b.count;
         const double delta = b.mean - a.mean;
-        const double weight = double(b.count) / count;
+        double weight;
+#ifdef __CUDA_ARCH__
+        if constexpr (WithinTile) weight = b.count * reciprocals.value[count];
+        else
+#endif
+            weight = double(b.count) / count;
         return {a.mean + delta * weight,
                 a.m2 + b.m2 + delta * delta * a.count * weight, count};
     }
@@ -49,7 +65,7 @@ inline cudaError_t reduce_batch(void* temp, std::size_t& bytes, Moments* in, Mom
     // allocation or a device copy, even for a short final launch.
     auto starts = thrust::make_transform_iterator(thrust::make_counting_iterator(0), Segment{n});
     return cub::DeviceSegmentedReduce::Reduce(temp, bytes, in, out, outputs, starts, starts + 1,
-                                               Merge{}, Moments{}, stream);
+                                               Merge<>{}, Moments{}, stream);
 }
 
 inline void check(cudaError_t status) {
@@ -62,7 +78,7 @@ constexpr int small_range = 1 << 14;
 // With several outputs each lane owns one path. This avoids N online
 // accumulators and gives a balanced, division-free merge for full warps.
 __host__ __device__ constexpr unsigned tile(int outputs, int count) {
-    return outputs == 1 && count > small_range ? 128 : 32;
+    return outputs == 1 && count > small_range ? max_tile : 32;
 }
 
 __device__ inline Moments balanced(double value) {
@@ -111,7 +127,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
                     const double value = values;
                     const double delta = value - m.mean;
                     ++m.count;
-                    m.mean += delta / m.count;
+                    m.mean += delta * reciprocals.value[m.count];
                     m.m2 += delta * (value - m.mean);
                 } else {
                     #pragma unroll
@@ -141,7 +157,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
     __shared__ typename Reduce::TempStorage storage[threads / 32];
     const unsigned w = threadIdx.x / 32;
     if constexpr (N == 1) {
-        const Moments result = Reduce(storage[w]).Reduce(local[0], Merge{});
+        const Moments result = Reduce(storage[w]).Reduce(local[0], Merge<true>{});
         if (lane == 0) partials[warp] = result;
     } else {
         // Compact the four warp summaries to one per output per block.
@@ -150,7 +166,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
         #pragma unroll
         for (int k = 0; k < N; ++k) {
             const Moments result = count == 32 ? balanced(local[k].mean)
-                : Reduce(storage[w]).Reduce(local[k], Merge{});
+                : Reduce(storage[w]).Reduce(local[k], Merge<>{});
             if (lane == 0) summaries[w][k] = result;
             if (k + 1 < N) __syncwarp();
         }
@@ -160,7 +176,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
             Moments result = summaries[0][k];
             #pragma unroll
             for (int j = 1; j < threads / 32; ++j)
-                result = Merge{}(result, summaries[j][k]);
+                result = Merge<>{}(result, summaries[j][k]);
             partials[std::size_t(k) * stride + blockIdx.x] = result;
         }
     }
@@ -195,7 +211,7 @@ public:
         const auto prefix = (sizeof(Moments) * outputs * slots + 255) & ~std::size_t(255);
         Moments* unused = nullptr;
         detail::check(cub::DeviceReduce::Reduce(nullptr, bytes_, unused, unused,
-                                                slots, detail::Merge{}, Moments{}));
+                                                slots, detail::Merge<>{}, Moments{}));
         if (outputs > 1) {
             std::size_t bytes = 0;
             detail::check(detail::reduce_batch(nullptr, bytes, unused, unused, slots, outputs, nullptr));
@@ -250,7 +266,7 @@ public:
         auto bytes = bytes_;
         if constexpr (N == 1)
             detail::check(cub::DeviceReduce::Reduce(scratch_, bytes, partials_, out, n,
-                                                    detail::Merge{}, Moments{}, stream));
+                                                    detail::Merge<>{}, Moments{}, stream));
         else
             detail::check(detail::reduce_batch(scratch_, bytes, partials_, out, n, N, stream));
     }
