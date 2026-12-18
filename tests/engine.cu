@@ -200,7 +200,7 @@ void test_batch() {
     constexpr int horizon = 65;
     gpu::Engine engine(32769, horizon, seed, 3);
     Buffer<gpu::Moments> out(3);
-    for (int n : {1, 31, 32, 33, 159, 32769}) {
+    for (int n : {1, 31, 32, 33, 127, 128, 129, 159, 32769}) {
         const unsigned first = ~0u - (n - 1);
         engine.launch_batch<3>({first, n}, Multiple{}, out.data, nullptr);
         check(cudaDeviceSynchronize());

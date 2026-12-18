@@ -98,15 +98,16 @@ __device__ inline Moments balanced(double value) {
 
 constexpr unsigned threads = 128;
 
-template<int N, bool Wide, class Process>
+template<int N, bool Wide, bool BlockSummary, class Process>
 __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
                          Process process, Moments* partials, int stride) {
     const unsigned warp = (blockIdx.x * threads + threadIdx.x) / 32;
-    const unsigned offset = warp * tile(N, range.count);
-    if (N == 1 && offset >= unsigned(range.count)) return;
+    const unsigned per_warp = BlockSummary ? 32 : tile(N, range.count);
+    const unsigned offset = warp * per_warp;
+    if (!BlockSummary && offset >= unsigned(range.count)) return;
     const unsigned lane = threadIdx.x % 32;
     const unsigned count = offset < unsigned(range.count)
-        ? min(tile(N, range.count), unsigned(range.count) - offset) : 0;
+        ? min(per_warp, unsigned(range.count) - offset) : 0;
     const unsigned first = range.first + offset;
     unsigned next = 32, age = 0;
     bool live = lane < count;
@@ -122,7 +123,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
             const bool stopped = advance<Wide>(table, id, age, end, process, state);
             if (stopped || age == steps) {
                 const auto values = process.finish(id, state, age, stopped);
-                if constexpr (N == 1) {
+                if constexpr (!BlockSummary) {
                     auto& m = local[0];
                     const double value = values;
                     const double delta = value - m.mean;
@@ -130,13 +131,16 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
                     m.mean += delta * reciprocals.value[m.count];
                     m.m2 += delta * (value - m.mean);
                 } else {
-                    #pragma unroll
-                    for (int k = 0; k < N; ++k) local[k] = {double(values[k]), 0, 1};
+                    if constexpr (N == 1) local[0] = {double(values), 0, 1};
+                    else {
+                        #pragma unroll
+                        for (int k = 0; k < N; ++k) local[k] = {double(values[k]), 0, 1};
+                    }
                 }
                 live = false;
             }
         }
-        if constexpr (N > 1) break;
+        if constexpr (BlockSummary) break;
         if (next >= count) break;
         const unsigned holes = __ballot_sync(0xffffffffu, !live);
         const unsigned vacancies = __popc(holes);
@@ -156,7 +160,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
     using Reduce = cub::WarpReduce<Moments>;
     __shared__ typename Reduce::TempStorage storage[threads / 32];
     const unsigned w = threadIdx.x / 32;
-    if constexpr (N == 1) {
+    if constexpr (!BlockSummary) {
         const Moments result = Reduce(storage[w]).Reduce(local[0], Merge<true>{});
         if (lane == 0) partials[warp] = result;
     } else {
@@ -256,22 +260,35 @@ public:
         const int num_warps = warps(range.count, N);
         constexpr int per_block = detail::threads / 32;
         const int blocks = (num_warps + per_block - 1) / per_block;
+        // One block can write its final summary straight to the caller.
+        // Keep block barriers out of the general scalar kernel.
         const int n = N == 1 ? num_warps : blocks;
-        // Only row zero contains the shift, so row three contributes
-        // zero if every path ID fits in three bytes.
-        if (range.first + unsigned(range.count - 1) < (1u << 24))
-            detail::simulate<N, false><<<blocks, detail::threads, 0, stream>>>(
-                range, steps_, table_.get(), process, partials_, n);
-        else
-            detail::simulate<N, true><<<blocks, detail::threads, 0, stream>>>(
-                range, steps_, table_.get(), process, partials_, n);
-        detail::check(cudaGetLastError());
+        if (blocks == 1) {
+            dispatch<N, true>(range, process, out, 1, 1, stream);
+            return;
+        }
+        dispatch<N, (N > 1)>(range, process, partials_, blocks, n, stream);
         auto bytes = bytes_;
         if constexpr (N == 1)
             detail::check(cub::DeviceReduce::Reduce(scratch_, bytes, partials_, out, n,
                                                     detail::Merge<>{}, Moments{}, stream));
         else
             detail::check(detail::reduce_batch(scratch_, bytes, partials_, out, n, N, stream));
+    }
+
+private:
+    template<int N, bool BlockSummary, class Process>
+    void dispatch(PathRange range, const Process& process, Moments* dest, int blocks,
+                  int stride, cudaStream_t stream) {
+        // Only row zero contains the shift, so row three contributes
+        // zero if every path ID fits in three bytes.
+        if (range.first + unsigned(range.count - 1) < (1u << 24))
+            detail::simulate<N, false, BlockSummary><<<blocks, detail::threads, 0, stream>>>(
+                range, steps_, table_.get(), process, dest, stride);
+        else
+            detail::simulate<N, true, BlockSummary><<<blocks, detail::threads, 0, stream>>>(
+                range, steps_, table_.get(), process, dest, stride);
+        detail::check(cudaGetLastError());
     }
 };
 

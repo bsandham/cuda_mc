@@ -50,3 +50,22 @@ horizon, including the final conditional innovation.
 The 101-seed validation retained the three bridge RMSEs reported in
 [the original review](review.md). The direct 524,288-path, 252-step
 case at −4 was flat at about 200 µs.
+
+## 3. Finish single-block launches in place
+
+[NVIDIA's 2026 kernel fusion article](https://developer.nvidia.com/blog/kernel-fusion-in-nvidia-cuda-optimizing-memory-traffic-and-launch-overhead/)
+describes the cost of round-tripping intermediate data and launching
+another kernel. At up to 128 paths the block already has all samples.
+It can write the final moments to the caller for scalar, bridge and
+portfolio launches. Specialising the block merge at compile time kept
+its barrier out of larger scalar kernels. A runtime branch prototype
+slowed the 524,288-path early-stop walk by about 3%.
+
+| 252 steps, floor −4 | Before µs | After µs | Speedup |
+|---|---:|---:|---:|
+| 32 paths | 16.34 [15.41, 26.48] | 12.35 [12.31, 12.37] | 1.32× |
+| 128 paths | 16.02 [16.00, 17.34] | 13.15 [12.99, 13.42] | 1.22× |
+| 524,288 paths | 202.24 [198.53, 209.92] | 200.68 [199.30, 201.22] | 1.01× |
+
+Timings at small grid sizes are sensitive to launch jitter. Tests cover
+127, 128 and 129 paths, including partial and empty warps.
