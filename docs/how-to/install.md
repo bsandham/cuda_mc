@@ -1,0 +1,51 @@
+# Install with CMake
+
+From a [configured checkout](../tutorials/getting-started.md), build the
+library and install it under an isolated prefix.
+
+```sh
+cmake --build build --target cuda_mc
+cmake --install build --prefix "$PWD/build/prefix"
+```
+
+The install contains CUDA headers, a static library for CPU table preparation
+and the `cuda_mc::cuda_mc` target. The consumer does not need a separate
+Sobol installation.
+
+## Test the installed package
+
+Make sure NVCC is on your path. This smoke test targets SM 80 so it also
+works on a machine with a toolkit and no GPU.
+
+```sh
+cmake -S tests/consumer -B build/consumer -DCMAKE_CUDA_ARCHITECTURES=80 \
+  -DCMAKE_PREFIX_PATH="$PWD/build/prefix"
+cmake --build build/consumer
+./build/consumer/check_install
+```
+
+The executable instantiates the kernel and checks invalid horizons before
+any device allocation. A successful run exits with status zero and no output.
+
+## Link your own executable
+
+Save this as `CMakeLists.txt` next to a copy of
+[walk.cu](https://github.com/bsandham/cuda_mc/blob/main/examples/walk.cu).
+
+```cmake
+cmake_minimum_required(VERSION 3.25)
+project(walk LANGUAGES CXX CUDA)
+find_package(cuda_mc CONFIG REQUIRED)
+add_executable(walk walk.cu)
+target_link_libraries(walk PRIVATE cuda_mc::cuda_mc)
+```
+
+From that directory, replace `/path/to/cuda_mc/build/prefix` with the
+absolute install prefix. Use a machine with a visible GPU for this example.
+
+```sh
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/cuda_mc/build/prefix \
+  -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build
+./build/walk
+```

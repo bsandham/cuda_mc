@@ -21,6 +21,9 @@ target_include_directories(cuda_mc PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
+add_executable(example_walk examples/walk.cu)
+target_link_libraries(example_walk PRIVATE cuda_mc::cuda_mc)
+
 enable_testing()
 add_executable(test_sobol tests/sobol.cpp)
 target_link_libraries(test_sobol PRIVATE cuda_mc simd_mc_sobol::simd_mc_sobol)

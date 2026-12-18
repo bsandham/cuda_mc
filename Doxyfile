@@ -1,0 +1,12 @@
+PROJECT_NAME           = cuda_mc
+INPUT                  = include/cuda_mc/engine.cuh
+FILE_PATTERNS          = *.cuh
+EXTENSION_MAPPING      = cuh=C++
+EXCLUDE_SYMBOLS        = cuda_mc::detail*
+WARN_AS_ERROR          = YES
+QUIET                  = YES
+GENERATE_LATEX         = NO
+HAVE_DOT               = NO
+HTML_OUTPUT            = docs/api
+SHOW_FILES             = NO
+SHOW_USED_FILES        = NO

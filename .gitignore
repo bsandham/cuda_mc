@@ -2,3 +2,6 @@
 /.cache/
 /compile_commands.json
 /CMakeUserPresets.json
+/docs/api/
+/site/
+/.venv/

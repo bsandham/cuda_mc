@@ -1,0 +1,64 @@
+site_name: cuda_mc
+site_description: CUDA Monte Carlo simulation for stopped Gaussian paths
+site_url: https://bsandham.github.io/cuda_mc/
+repo_url: https://github.com/bsandham/cuda_mc
+repo_name: bsandham/cuda_mc
+edit_uri: edit/main/docs/
+docs_dir: docs
+site_dir: site
+strict: true
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    anchors: warn
+    unrecognized_links: warn
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - content.action.edit
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+nav:
+  - Home: index.md
+  - Tutorial:
+      - Run a stopped walk: tutorials/getting-started.md
+  - How-to:
+      - Share paths and estimate error: how-to/launch.md
+      - Install with CMake: how-to/install.md
+      - Reproduce benchmarks: how-to/benchmark.md
+      - Contribute: how-to/contribute.md
+  - Reference:
+      - Engine and callback contracts: reference/engine.md
+      - C++ API: api/annotated.html
+  - Explanation:
+      - Sampling and scheduling: explanation/design.md
+      - Optimisation review: explanation/review.md
+      - Further CUDA tuning: explanation/tuning.md
+
+plugins:
+  - search
+markdown_extensions:
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      check_paths: true

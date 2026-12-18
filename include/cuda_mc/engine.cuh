@@ -13,17 +13,20 @@
 #include <stdexcept>
 #include <vector>
 
+/// CUDA simulation of stopped Gaussian paths.
 namespace cuda_mc {
 
+/// Contiguous global path IDs for one launch. The last ID must fit in 32 bits.
 struct PathRange {
-    unsigned first;
-    int count;
+    unsigned first; ///< First ID, inclusive.
+    int count;      ///< Number of paths per seed, from one to the engine capacity.
 };
 
+/// Summary for one payoff under one scramble, including paths that stopped early.
 struct Moments {
-    double mean;
-    double m2;
-    unsigned count;
+    double mean;    ///< Arithmetic mean of the values returned by finish.
+    double m2;      ///< Sum of squared deviations from the mean.
+    unsigned count; ///< Number of completed paths.
 };
 
 namespace detail {
@@ -189,6 +192,9 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
 
 } // namespace detail
 
+/// Owns the sampling tables and reduction workspace on the current CUDA device.
+/// Serialise launches on each engine. Keep the engine and output buffer alive
+/// until the stream finishes. Check the stream for asynchronous CUDA failures.
 class Engine {
     int capacity_, outputs_, replicas_;
     unsigned steps_;
@@ -248,11 +254,13 @@ class Engine {
     }
 
 public:
+    /// Reserve space for up to capacity paths, 1–1000 steps and 1–32 outputs.
+    /// The seed selects a scrambled Sobol net. Construction synchronises the default stream.
     Engine(int capacity, int steps, std::uint64_t seed, int outputs = 1)
         : Engine(capacity, steps, &seed, 1, outputs) {}
 
-    // Results are seed-major. Supply seeds.size() * N device Moments for
-    // every launch. Callbacks see the same ID range in every grid row.
+    /// Run the same ID range for each of 1–65535 seeds. Allocate seeds.size() * N
+    /// device Moments. Result r * N + k holds payoff k for seed r, both zero-based.
     static Engine replicated(int capacity, int steps, const std::vector<std::uint64_t>& seeds,
                              int outputs = 1) {
         if (seeds.empty() || seeds.size() > 65535)
@@ -260,19 +268,22 @@ public:
         return Engine(capacity, steps, seeds.data(), int(seeds.size()), outputs);
     }
 
-    // The engine owns one workspace. Serialise launches that share it.
+    /// Enqueue a scalar process with start, step and finish callbacks.
+    /// Write one Moments per seed to out on the supplied stream.
     template<class Process>
     void launch(PathRange range, Process process, Moments* out, cudaStream_t stream) {
         launch_batch<1>(range, process, out, stream);
     }
 
-    // Conditioning changes the draw-to-step mapping.
+    /// Enqueue N outputs per seed using a sequential Brownian bridge.
+    /// The first normal fixes the terminal sum. The process still sees steps in time order.
     template<int N = 1, class Process>
     void launch_bridge(PathRange range, Process process, Moments* out, cudaStream_t stream) {
         launch_batch<N>(range, detail::Bridge<Process>{process, bridge_}, out, stream);
     }
 
-    // For N > 1, finish returns N indexable values. Store N summaries per seed.
+    /// Enqueue N payoffs that share dynamics and stopping. N must fit the output capacity.
+    /// For N > 1, finish returns N indexable values. Store N consecutive Moments per seed.
     template<int N, class Process>
     void launch_batch(PathRange range, Process process, Moments* out, cudaStream_t stream) {
         static_assert(N >= 1 && N <= 32);
