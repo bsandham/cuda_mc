@@ -239,6 +239,7 @@ int main() {
     test_paths(24576, 65, 0);
     test_paths(24576, 252, 0);
     test_paths(16385, 129, 0);
+    for (int n : {32767, 32768, 32769}) test_paths(n, 252, (1u << 24) - 1234);
     for (int n : {1, 31, 32, 33, 127, 128, 129, 4099, 100003})
         test_paths(n, 65, ~0u - unsigned(n - 1));
     for (int steps : {1, 2, 3, 4, 7, 8, 9, 15, 17, 31, 32, 33, 252, 999})

@@ -69,3 +69,26 @@ slowed the 524,288-path early-stop walk by about 3%.
 
 Timings at small grid sizes are sensitive to launch jitter. Tests cover
 127, 128 and 129 paths, including partial and empty warps.
+
+## 4. Match scalar scheduling to grid size
+
+[NVIDIA's execution configuration guidance](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/)
+motivated a sweep of the trade-off between active warps and work per lane.
+A 32,768-path run with refill exposes 256 warps. Assigning one path per
+lane exposes 1,024. The latter now merges per block so both schedules
+write one summary per 128 paths. This also removes the old jump in
+workspace size at the schedule transition.
+
+| 252 steps, floor −4 | Before µs | After µs | Speedup |
+|---|---:|---:|---:|
+| 4,096 paths | 19.48 [18.97, 26.09] | 17.10 [16.99, 17.11] | 1.14× |
+| 16,384 paths | 29.02 [29.01, 29.11] | 22.02 [21.98, 22.06] | 1.32× |
+| 32,768 paths | 45.17 [45.14, 45.22] | 29.01 [28.78, 29.52] | 1.56× |
+| 65,536 paths | 48.79 [48.77, 48.90] | 48.86 [48.73, 48.90] | 1.00× |
+
+Extending the policy to 65,536 paths hurt the 1,000-step walk at that
+size. At 32,768 paths, eight-step walks also regressed. The final cutoff
+is 32,768 paths for walks longer than eight steps. The single-block
+case always uses fixed assignment. The unchanged 32-path case varied
+from 12.50 to 14.27 µs in this comparison. Recheck these thresholds
+on other GPUs and callbacks with larger state.

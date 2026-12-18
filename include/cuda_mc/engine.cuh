@@ -73,13 +73,9 @@ inline void check(cudaError_t status) {
 }
 
 // Short launches need enough warps to cover the device.
-constexpr int small_range = 1 << 14;
+constexpr int small_range = 1 << 15;
 
-// With several outputs each lane owns one path. This avoids N online
-// accumulators and gives a balanced, division-free merge for full warps.
-__host__ __device__ constexpr unsigned tile(int outputs, int count) {
-    return outputs == 1 && count > small_range ? max_tile : 32;
-}
+constexpr unsigned poll = 64;
 
 __device__ inline Moments balanced(double value) {
     // Each stage combines two groups of the same size. The mean weight
@@ -102,7 +98,7 @@ template<int N, bool Wide, bool BlockSummary, class Process>
 __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
                          Process process, Moments* partials, int stride) {
     const unsigned warp = (blockIdx.x * threads + threadIdx.x) / 32;
-    const unsigned per_warp = BlockSummary ? 32 : tile(N, range.count);
+    const unsigned per_warp = BlockSummary ? 32 : max_tile;
     const unsigned offset = warp * per_warp;
     if (!BlockSummary && offset >= unsigned(range.count)) return;
     const unsigned lane = threadIdx.x % 32;
@@ -119,7 +115,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
     for (;;) {
         // Poll every 64 steps, then drain without votes after the final refill.
         if (live) {
-            const unsigned end = next < count ? min(age + 64, steps) : steps;
+            const unsigned end = next < count ? min(age + poll, steps) : steps;
             const bool stopped = advance<Wide>(table, id, age, end, process, state);
             if (stopped || age == steps) {
                 const auto values = process.finish(id, state, age, stopped);
@@ -197,7 +193,11 @@ class Engine {
     void* scratch_;
     std::size_t bytes_ = 0;
 
-    static int warps(int n, int outputs) { return 1 + (n - 1) / detail::tile(outputs, n); }
+    // A refill warp and a fixed-assignment block both cover 128 IDs.
+    static int summaries(int count) {
+        static_assert(detail::threads == detail::max_tile);
+        return 1 + (count - 1) / detail::threads;
+    }
 
 public:
     Engine(int capacity, int steps, std::uint64_t seed, int outputs = 1)
@@ -209,11 +209,7 @@ public:
         const auto size = quads * sizeof(detail::Quad);
         const auto weights = (steps * sizeof(float2) + 255) & ~std::size_t(255);
         const auto upload = host.size() * sizeof(detail::Basis);
-        // A batch writes one partial per block of 128 paths. A scalar
-        // launch writes one per warp and can need more slots below the cutoff.
-        static_assert(detail::threads == 128);
-        const int slots = std::max(warps(capacity, 1),
-                                   warps(std::min(capacity, detail::small_range), 1));
+        const int slots = summaries(capacity);
         const auto prefix = (sizeof(Moments) * outputs * slots + 255) & ~std::size_t(255);
         Moments* unused = nullptr;
         detail::check(cub::DeviceReduce::Reduce(nullptr, bytes_, unused, unused,
@@ -257,17 +253,23 @@ public:
         if (!out || range.count < 1 || range.count > capacity_ ||
             range.first > ~0u - unsigned(range.count - 1))
             throw std::invalid_argument("Invalid output or path range");
-        const int num_warps = warps(range.count, N);
-        constexpr int per_block = detail::threads / 32;
-        const int blocks = (num_warps + per_block - 1) / per_block;
-        // One block can write its final summary straight to the caller.
-        // Keep block barriers out of the general scalar kernel.
-        const int n = N == 1 ? num_warps : blocks;
-        if (blocks == 1) {
+        const int n = summaries(range.count);
+        if (n == 1) {
             dispatch<N, true>(range, process, out, 1, 1, stream);
             return;
         }
-        dispatch<N, (N > 1)>(range, process, partials_, blocks, n, stream);
+        // Use more warps for small grids. For large grids or walks of
+        // at most one unrolled group, amortise the reduction over
+        // four paths per lane on average.
+        if constexpr (N > 1) {
+            dispatch<N, true>(range, process, partials_, n, n, stream);
+        } else if (range.count <= detail::small_range && steps_ > 8) {
+            dispatch<1, true>(range, process, partials_, n, n, stream);
+        } else {
+            constexpr int per_block = detail::threads / 32;
+            dispatch<1, false>(range, process, partials_, (n + per_block - 1) / per_block,
+                               n, stream);
+        }
         auto bytes = bytes_;
         if constexpr (N == 1)
             detail::check(cub::DeviceReduce::Reduce(scratch_, bytes, partials_, out, n,

@@ -5,7 +5,7 @@ estimates one payoff. A batch estimates several payoffs on the same paths.
 Both accumulate FP64 statistics. An optional sequential Brownian bridge
 can reduce the number of paths needed for a given error target.
 
-See the [optimisation review](benchmarks/review.md) for measurements,
+See the [optimisation review](benchmarks/review.md) and [further tuning](benchmarks/tuning.md) for measurements,
 accuracy checks and workload limitations.
 
 ## Build
@@ -116,13 +116,15 @@ lookups, each packing four dimensions. Every group of four steps uses
 four Box–Muller pairs together for each complete eight-step group.
 Unused draws never reach the callbacks.
 
-For scalar launches above 16,384 paths, each warp owns up to 128 paths.
+A scalar launch uses one path per lane up to 128 paths, or up to 32,768
+paths for horizons longer than eight steps. Larger launches use warp
+refill. Each refill warp owns up to 128 paths.
 Every 64 steps a ballot identifies free lanes. When at least four are
 free, they take new IDs. Survivors keep their state. After the last
-admission lanes drain independently. Smaller launches and batches use
-one path per lane. Scalar launches combine Welford summaries with CUB.
-Batches merge within a block and use one segmented reduction across
-outputs. Different reduction trees can change rounding.
+admission lanes drain independently. Refill uses cached FP64 reciprocals
+for bounded Welford updates. Batches always use one path per lane.
+Fixed assignments merge within a block. A single block can write the
+final result directly. Larger batches use a segmented reduction. Different reduction trees can change rounding.
 
 ## Benchmarks
 
