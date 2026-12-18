@@ -11,7 +11,7 @@ namespace cuda_mc::detail {
 template<class Process>
 struct Bridge {
     Process process;
-    unsigned steps;
+    const float2* weights;
 
     struct State {
         decltype(std::declval<Process&>().start(0u)) inner;
@@ -21,12 +21,12 @@ struct Bridge {
     __device__ State start(unsigned id) { return {process.start(id), 0}; }
 
     __device__ bool step(State& state, unsigned age, float z) {
+        const float2 w = weights[age];
         if (age == 0) {
-            state.remaining = sqrtf(float(steps)) * z;
+            state.remaining = w.x * z;
             return false;
         }
-        const float inv = 1.f / float(steps - age + 1);
-        const float x = __fmaf_rn(sqrtf(1.f - inv), z, state.remaining * inv);
+        const float x = __fmaf_rn(w.y, z, state.remaining * w.x);
         state.remaining -= x;
         return process.step(state.inner, age - 1, x);
     }

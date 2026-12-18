@@ -18,7 +18,18 @@ __device__ inline std::uint64_t expand_byte(const Basis& basis, unsigned row, un
     return bits;
 }
 
-static __global__ void expand(const Basis* basis, unsigned pairs, Quad* table) {
+static __global__ void expand(const Basis* basis, unsigned steps, Quad* table, float2* bridge) {
+    // All paths use the same conditional weights. Compute them once with
+    // the original device arithmetic, in the existing setup launch.
+    const unsigned age = blockIdx.x * blockDim.x + threadIdx.x;
+    if (age < steps) {
+        if (age == 0) bridge[0] = {sqrtf(float(steps)), 0.f};
+        else {
+            const float inv = 1.f / float(steps - age + 1);
+            bridge[age] = {inv, sqrtf(1.f - inv)};
+        }
+    }
+    const unsigned pairs = (steps + 1) / 2;
     const unsigned row = blockIdx.x % 4;
     const unsigned q = blockIdx.x / 4;
     const unsigned i = threadIdx.x;

@@ -60,12 +60,18 @@ void test_samples() {
     Buffer<gpu::detail::Basis> basis(500);
     Buffer<gpu::detail::Quad> table(250);
     std::copy(host.begin(), host.end(), basis.data);
-    gpu::detail::expand<<<1000, 256>>>(basis.data, 500, table.data);
+    Buffer<float2> bridge(1000);
+    gpu::detail::expand<<<1000, 256>>>(basis.data, 1000, table.data, bridge.data);
     constexpr unsigned draws = 1 << 18;
     Buffer<uint2> words(draws);
     Buffer<float2> normals(draws);
     sample<<<draws / 128, 128>>>(table.data, words.data, normals.data);
     check(cudaDeviceSynchronize());
+    REQUIRE(bridge[0].x == std::sqrt(1000.f));
+    for (unsigned i = 1; i < 1000; ++i) {
+        const float inv = 1.f / (1001 - i);
+        REQUIRE(bridge[i].x == inv && bridge[i].y == std::sqrt(1.f - inv));
+    }
     for (unsigned i = 0; i < draws; ++i) {
         const unsigned id = i * 0x9e3779b9u;
         const auto expected = reference(host[i % 500], id);

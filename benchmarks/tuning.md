@@ -30,3 +30,23 @@ large-offset moment tests passed.
 
 For this first comparison compile the same sweep against the baseline
 headers and library. Later commits include the CMake target.
+
+## 2. Precompute sequential bridge weights
+
+[QuantLib's bridge](https://github.com/lballabio/QuantLib/blob/master/ql/methods/montecarlo/brownianbridge.hpp)
+stores conditional weights and standard deviations. Our sequential order
+also has coefficients that depend only on age and horizon. The existing
+table expansion kernel now computes the endpoint scale and each pair of
+weights once per engine. This adds eight bytes per step, rounded to 256
+bytes, for every engine. The tests check every weight at the maximum
+horizon, including the final conditional innovation.
+
+| Bridge paths, steps, floor | Before µs | After µs | Speedup |
+|---|---:|---:|---:|
+| 4,096, 252, −4 | 36.38 [36.16, 37.86] | 29.76 [29.63, 30.64] | 1.22× |
+| 524,288, 252, −4 | 412.80 [407.00, 412.93] | 303.46 [301.70, 304.26] | 1.36× |
+| 524,288, 1,000, −1000 | 2054.10 [2042.20, 2081.10] | 1382.02 [1376.64, 1387.26] | 1.49× |
+
+The 101-seed validation retained the three bridge RMSEs reported in
+[the original review](review.md). The direct 524,288-path, 252-step
+case at −4 was flat at about 200 µs.

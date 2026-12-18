@@ -188,6 +188,7 @@ class Engine {
     int capacity_, outputs_;
     unsigned steps_;
     std::unique_ptr<detail::Quad, decltype(&cudaFree)> table_{nullptr, cudaFree};
+    float2* bridge_;
     Moments* partials_;
     void* scratch_;
     std::size_t bytes_ = 0;
@@ -202,6 +203,7 @@ public:
         const auto host = detail::prepare(steps, seed);
         const auto quads = (host.size() + 1) / 2;
         const auto size = quads * sizeof(detail::Quad);
+        const auto weights = (steps * sizeof(float2) + 255) & ~std::size_t(255);
         const auto upload = host.size() * sizeof(detail::Basis);
         // A batch writes one partial per block of 128 paths. A scalar
         // launch writes one per warp and can need more slots below the cutoff.
@@ -218,14 +220,15 @@ public:
             bytes_ = std::max(bytes_, bytes);
         }
         detail::Quad* data;
-        detail::check(cudaMalloc(&data, size + std::max(prefix + bytes_, upload)));
+        detail::check(cudaMalloc(&data, size + weights + std::max(prefix + bytes_, upload)));
         table_.reset(data);
-        partials_ = reinterpret_cast<Moments*>(data + quads);
+        bridge_ = reinterpret_cast<float2*>(data + quads);
+        partials_ = reinterpret_cast<Moments*>(reinterpret_cast<unsigned char*>(bridge_) + weights);
         scratch_ = reinterpret_cast<unsigned char*>(partials_) + prefix;
         // Reuse the reduction workspace for the short-lived upload.
         auto* basis = reinterpret_cast<detail::Basis*>(partials_);
         detail::check(cudaMemcpy(basis, host.data(), upload, cudaMemcpyHostToDevice));
-        detail::expand<<<4 * quads, 256>>>(basis, unsigned(host.size()), data);
+        detail::expand<<<4 * quads, 256>>>(basis, steps_, data, bridge_);
         detail::check(cudaGetLastError());
         detail::check(cudaStreamSynchronize(nullptr));
     }
@@ -239,7 +242,7 @@ public:
     // Conditioning changes the draw-to-step mapping.
     template<int N = 1, class Process>
     void launch_bridge(PathRange range, Process process, Moments* out, cudaStream_t stream) {
-        launch_batch<N>(range, detail::Bridge<Process>{process, steps_}, out, stream);
+        launch_batch<N>(range, detail::Bridge<Process>{process, bridge_}, out, stream);
     }
 
     // For N > 1, finish returns N indexable values and out holds N summaries.
