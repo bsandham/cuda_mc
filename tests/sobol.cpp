@@ -3,8 +3,21 @@
 #include <bit>
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 
 int main() {
+    for (int steps : {0, -1, 1001}) {
+        bool rejected = false;
+        try {
+            (void)cuda_mc::detail::prepare(steps, 42);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected) {
+            std::fprintf(stderr, "prepare(%d) did not throw\n", steps);
+            return 1;
+        }
+    }
     std::mt19937 random(42);
     for (auto seed : {0ULL, 0x917354b601234567ULL, ~0ULL}) {
         for (int steps : {1, 2, 3, 252, 999, 1000}) {
