@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sobol.hpp"
+#include "prepare.hpp"
 #include <cuda_runtime.h>
 
 namespace cuda_mc::detail {

@@ -8,18 +8,20 @@ project(cuda_mc LANGUAGES CXX CUDA)
 include(GNUInstallDirs)
 include(FetchContent)
 FetchContent_Declare(sobol
-    URL https://github.com/bsandham/sobol/releases/download/v0.3.0/simd_mc_sobol-0.3.0-headers.tar.gz
-    URL_HASH SHA256=19b43171714ce826102d4a5f16d9cdc564e786dc9353458b1798ac5b08d0eafe)
+    URL https://github.com/bsandham/sobol/releases/download/v0.4.0/simd_mc_sobol-0.4.0-headers.tar.gz
+    URL_HASH SHA256=e632b258ea10c7030a13dd87523304ab926ce8bb1fc3840dc3cd1547c46d48c5)
 FetchContent_MakeAvailable(sobol)
-find_package(simd_mc_sobol 0.3.0 EXACT CONFIG REQUIRED PATHS "${sobol_SOURCE_DIR}" NO_DEFAULT_PATH)
+find_package(simd_mc_sobol 0.4.0 EXACT CONFIG REQUIRED PATHS "${sobol_SOURCE_DIR}" NO_DEFAULT_PATH)
 
-add_library(cuda_mc STATIC src/sobol.cpp)
+add_library(cuda_mc STATIC src/prepare.cpp)
 add_library(cuda_mc::cuda_mc ALIAS cuda_mc)
 target_compile_features(cuda_mc PUBLIC cuda_std_17)
 target_link_libraries(cuda_mc PRIVATE $<BUILD_INTERFACE:simd_mc_sobol::simd_mc_sobol>)
 target_include_directories(cuda_mc PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+    $<BUILD_INTERFACE:${sobol_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/cuda_mc/vendor>)
 
 add_executable(example_walk examples/walk.cu)
 target_link_libraries(example_walk PRIVATE cuda_mc::cuda_mc)
@@ -42,5 +44,11 @@ target_link_libraries(benchmark_replicates PRIVATE cuda_mc)
 
 install(TARGETS cuda_mc EXPORT cuda_mcTargets)
 install(DIRECTORY include/cuda_mc DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+# NVCC needs only the transport type. Keep the installed target self-contained
+# without installing over a consumer's independent Sobol package.
+install(FILES "${sobol_SOURCE_DIR}/include/sobol/path_basis.hpp"
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cuda_mc/vendor/sobol)
+install(FILES "${sobol_SOURCE_DIR}/share/licenses/simd_mc_sobol/LICENSE"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cuda_mc/simd_mc_sobol)
 install(EXPORT cuda_mcTargets NAMESPACE cuda_mc:: FILE cuda_mcConfig.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cuda_mc)
