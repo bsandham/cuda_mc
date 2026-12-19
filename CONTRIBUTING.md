@@ -46,6 +46,26 @@ as well. Hosted [CUDA CI](https://github.com/bsandham/cuda_mc/actions/workflows/
 also installs the package and builds a separate consumer. It cannot run
 GPU kernels.
 
+## Test a local Sobol package
+
+Make changes to sequence generation, scrambling and packed export in the
+[Sobol project](https://github.com/bsandham/sobol). The CUDA project owns
+the choice of horizon and scramble, device lookup tables and normal transform.
+To test changes across sibling checkouts, build a local installation of
+the same Sobol version pinned in `CMakeLists.txt`.
+
+```sh
+cmake -S ../sobol -B build/sobol-package -DCMAKE_BUILD_TYPE=Release
+cmake --install build/sobol-package --prefix "$PWD/build/sobol-prefix"
+cmake -S . -B build/local -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80 \
+  -DFETCHCONTENT_SOURCE_DIR_SOBOL="$PWD/build/sobol-prefix"
+cmake --build build/local --target test_sobol
+ctest --test-dir build/local -R '^sobol$' --no-tests=error --output-on-failure
+```
+
+Point the override at the extracted or installed package root. Use a fresh
+build directory without the override to verify the published archive.
+
 ## GPU available
 
 Use a fresh build directory so CMake detects your GPU architecture.

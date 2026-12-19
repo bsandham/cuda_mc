@@ -19,7 +19,7 @@ on the same paths.
 
 From a checkout with CMake 3.25+, GCC 13 or 14, CUDA 12.8 and an NVIDIA GPU,
 run the [stopped walk](examples/walk.cu). CMake fetches the checksum-verified
-[Sobol headers](https://github.com/bsandham/sobol/releases/tag/v0.3.0).
+[Sobol v0.4.0 package](https://github.com/bsandham/sobol/releases/tag/v0.4.0).
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --target example_walk -j 3 && ./build/example_walk

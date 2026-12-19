@@ -182,7 +182,7 @@ build-timing/benchmark_sampling
 build-timing/benchmark_sampling --validation
 build-timing/benchmark_portfolio
 # Optional, with cuRAND headers installed
-/usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_89 -Iinclude benchmarks/philox.cu -o build-timing/philox
+/usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_89 -Iinclude -Ibuild-timing/_deps/sobol-src/include benchmarks/philox.cu -o build-timing/philox
 build-timing/philox
 ```
 

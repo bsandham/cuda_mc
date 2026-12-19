@@ -2,9 +2,18 @@
 
 ## Why a path keeps its draws
 
-The CPU probes the zero and 32 single-bit indices of a linearly scrambled,
-digitally shifted [PathNet](https://github.com/bsandham/sobol/releases/tag/v0.3.0).
-The GPU expands this basis into four byte lookups, each packing four
+The engine uses [Sobol v0.4.0](https://github.com/bsandham/sobol/releases/tag/v0.4.0)
+for direction numbers, linear matrix scrambling, digital shifts and Gray
+coding. On the CPU, `PathNet::packed_basis()` exports the
+[paired coordinates](https://bsandham.github.io/sobol/explanation/design/#exporting-path-coordinates)
+directly from the scrambled directions. This replaces the earlier 33 cursor
+probes per seed. Each record holds the shift and 32 binary path ID deltas.
+
+Box–Muller consumes two coordinates for each pair of Gaussian draws. For an
+odd horizon the engine requests one extra Sobol dimension, since the final
+increment still depends on both coordinates.
+
+The GPU expands the records into four byte lookups, each packing four
 dimensions. Every group of four steps uses 16 KiB of table storage per seed.
 When the whole range is below 2²⁴, three lookups suffice. For a complete
 eight-step group the kernel computes four Box–Muller pairs together.
