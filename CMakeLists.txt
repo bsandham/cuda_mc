@@ -7,16 +7,9 @@ project(cuda_mc LANGUAGES CXX CUDA)
 
 include(GNUInstallDirs)
 include(FetchContent)
-# Sibling builds can consume the exact release archive before it is published.
-# Both sources must pass the same checksum.
-set(sobol_archive simd_mc_sobol-0.5.0-headers.tar.gz)
-set(sobol_url "${CMAKE_CURRENT_SOURCE_DIR}/../sobol/build/dist/${sobol_archive}")
-if(NOT EXISTS "${sobol_url}")
-    set(sobol_url "https://github.com/bsandham/sobol/releases/download/v0.5.0/${sobol_archive}")
-endif()
 FetchContent_Declare(sobol
-    URL "${sobol_url}"
-    URL_HASH SHA256=47d74207e11fe514ea44aca4be7f88fce1b8be8a4d8ea425e489016cbdd1d5a8)
+    URL https://github.com/bsandham/sobol/releases/download/v0.5.0/simd_mc_sobol-0.5.0-headers.tar.gz
+    URL_HASH SHA256=a4f29a126ff915c59540e6d62822243cd2bea0927b7c2462d11d79b1817508ef)
 FetchContent_MakeAvailable(sobol)
 find_package(simd_mc_sobol 0.5.0 EXACT CONFIG REQUIRED PATHS "${sobol_SOURCE_DIR}" NO_DEFAULT_PATH)
 
