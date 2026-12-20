@@ -198,6 +198,10 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
 class Engine {
     int capacity_, outputs_, replicas_;
     unsigned steps_;
+    // A short launch may still start at a high global ID. Retain the seeds
+    // until the first such launch, then keep its asynchronous upload alive.
+    std::vector<std::uint64_t> seeds_;
+    std::vector<detail::Basis> wide_upload_;
     std::unique_ptr<detail::Quad, decltype(&cudaFree)> table_{nullptr, cudaFree};
     float2* bridge_;
     Moments* partials_;
@@ -220,13 +224,9 @@ class Engine {
         if (slots > std::numeric_limits<int>::max() / segments)
             throw std::invalid_argument("Too many partial summaries");
 
-        auto host = detail::prepare(steps, seeds[0]);
-        const auto quads = (host.size() + 1) / 2;
-        host.reserve(host.size() * replicas);
-        for (int r = 1; r < replicas; ++r) {
-            const auto basis = detail::prepare(steps, seeds[r]);
-            host.insert(host.end(), basis.begin(), basis.end());
-        }
+        const auto host = detail::prepare(steps, seeds, replicas, unsigned(capacity - 1));
+        if (capacity <= 65536) seeds_.assign(seeds, seeds + replicas);
+        const std::size_t quads = (steps_ + 3) / 4;
         const auto size = quads * replicas * sizeof(detail::Quad);
         const auto weights = (steps * sizeof(float2) + 255) & ~std::size_t(255);
         const auto upload = host.size() * sizeof(detail::Basis);
@@ -245,12 +245,30 @@ class Engine {
         bridge_ = reinterpret_cast<float2*>(data + quads * replicas);
         partials_ = reinterpret_cast<Moments*>(reinterpret_cast<unsigned char*>(bridge_) + weights);
         scratch_ = reinterpret_cast<unsigned char*>(partials_) + prefix;
-        // Reuse the reduction workspace for the short-lived upload.
-        auto* basis = reinterpret_cast<detail::Basis*>(partials_);
-        detail::check(cudaMemcpy(basis, host.data(), upload, cudaMemcpyHostToDevice));
-        detail::expand<<<dim3(4 * quads, replicas), 256>>>(basis, steps_, data, bridge_);
-        detail::check(cudaGetLastError());
+        expand_basis(host, nullptr);
         detail::check(cudaStreamSynchronize(nullptr));
+    }
+
+    void expand_basis(const std::vector<detail::Basis>& host, cudaStream_t stream) {
+        // The launch and any earlier uses of the workspace are stream ordered.
+        auto* basis = reinterpret_cast<detail::Basis*>(partials_);
+        detail::check(cudaMemcpyAsync(basis, host.data(), host.size() * sizeof(*basis),
+                                      cudaMemcpyHostToDevice, stream));
+        const auto quads = (steps_ + 3) / 4;
+        detail::expand<<<dim3(4 * quads, replicas_), 256, 0, stream>>>(
+            basis, steps_, table_.get(), bridge_);
+        detail::check(cudaGetLastError());
+    }
+
+    void ensure_full_basis(cudaStream_t stream) {
+        if (wide_upload_.empty())
+            wide_upload_ = detail::prepare(steps_, seeds_.data(), seeds_.size(), ~0u);
+        cudaStreamCaptureStatus capture;
+        detail::check(cudaStreamIsCapturing(stream, &capture));
+        expand_basis(wide_upload_, stream);
+        // A captured upload need not execute. Keep ordinary launches independent
+        // of whether the graph is ever replayed.
+        if (capture == cudaStreamCaptureStatusNone) seeds_.clear();
     }
 
 public:
@@ -291,6 +309,8 @@ public:
         if (!out || range.count < 1 || range.count > capacity_ ||
             range.first > ~0u - unsigned(range.count - 1))
             throw std::invalid_argument("Invalid output or path range");
+        if (!seeds_.empty() && range.first + unsigned(range.count - 1) >= 65536)
+            ensure_full_basis(stream);
         const int n = summaries(range.count);
         if (n == 1) {
             dispatch<N, true>(range, process, out, 1, 1, stream);

@@ -10,7 +10,7 @@ cmake --install build --prefix "$PWD/build/prefix"
 
 The install contains CUDA headers, a static library for CPU table preparation
 and the `cuda_mc::cuda_mc` target. CMake fetches the checksum-verified
-[Sobol header package](https://github.com/bsandham/sobol/releases/tag/v0.4.0)
+[Sobol header package](https://github.com/bsandham/sobol/releases/tag/v0.5.0)
 when building the library. The C++23 translation unit calls `PathNet` and
 NVCC sees only the C++17-compatible `PathBasis` record. The install includes
 that header and its licence. Consumers need no separate Sobol installation.

@@ -7,13 +7,24 @@ project(cuda_mc LANGUAGES CXX CUDA)
 
 include(GNUInstallDirs)
 include(FetchContent)
+# Sibling builds can consume the exact release archive before it is published.
+# Both sources must pass the same checksum.
+set(sobol_archive simd_mc_sobol-0.5.0-headers.tar.gz)
+set(sobol_url "${CMAKE_CURRENT_SOURCE_DIR}/../sobol/build/dist/${sobol_archive}")
+if(NOT EXISTS "${sobol_url}")
+    set(sobol_url "https://github.com/bsandham/sobol/releases/download/v0.5.0/${sobol_archive}")
+endif()
 FetchContent_Declare(sobol
-    URL https://github.com/bsandham/sobol/releases/download/v0.4.0/simd_mc_sobol-0.4.0-headers.tar.gz
-    URL_HASH SHA256=e632b258ea10c7030a13dd87523304ab926ce8bb1fc3840dc3cd1547c46d48c5)
+    URL "${sobol_url}"
+    URL_HASH SHA256=47d74207e11fe514ea44aca4be7f88fce1b8be8a4d8ea425e489016cbdd1d5a8)
 FetchContent_MakeAvailable(sobol)
-find_package(simd_mc_sobol 0.4.0 EXACT CONFIG REQUIRED PATHS "${sobol_SOURCE_DIR}" NO_DEFAULT_PATH)
+find_package(simd_mc_sobol 0.5.0 EXACT CONFIG REQUIRED PATHS "${sobol_SOURCE_DIR}" NO_DEFAULT_PATH)
 
 add_library(cuda_mc STATIC src/prepare.cpp)
+find_package(OpenMP COMPONENTS CXX QUIET)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(cuda_mc PRIVATE OpenMP::OpenMP_CXX)
+endif()
 add_library(cuda_mc::cuda_mc ALIAS cuda_mc)
 target_compile_features(cuda_mc PUBLIC cuda_std_17)
 target_link_libraries(cuda_mc PRIVATE $<BUILD_INTERFACE:simd_mc_sobol::simd_mc_sobol>)
@@ -50,5 +61,8 @@ install(FILES "${sobol_SOURCE_DIR}/include/sobol/path_basis.hpp"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cuda_mc/vendor/sobol)
 install(FILES "${sobol_SOURCE_DIR}/share/licenses/simd_mc_sobol/LICENSE"
         DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cuda_mc/simd_mc_sobol)
-install(EXPORT cuda_mcTargets NAMESPACE cuda_mc:: FILE cuda_mcConfig.cmake
+configure_file(cmake/cuda_mcConfig.cmake.in cuda_mcConfig.cmake @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cuda_mcConfig.cmake"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cuda_mc)
+install(EXPORT cuda_mcTargets NAMESPACE cuda_mc:: FILE cuda_mcTargets.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cuda_mc)

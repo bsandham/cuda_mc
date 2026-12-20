@@ -2,12 +2,18 @@
 
 ## Why a path keeps its draws
 
-The engine uses [Sobol v0.4.0](https://github.com/bsandham/sobol/releases/tag/v0.4.0)
+The engine uses [Sobol v0.5.0](https://github.com/bsandham/sobol/releases/tag/v0.5.0)
 for direction numbers, linear matrix scrambling, digital shifts and Gray
-coding. On the CPU, `PathNet::packed_basis()` exports the
-[paired coordinates](https://bsandham.github.io/sobol/explanation/design/#exporting-path-coordinates)
-directly from the scrambled directions. This replaces the earlier 33 cursor
-probes per seed. Each record holds the shift and 32 binary path ID deltas.
+coding. The CPU prepares ordered batches of packed coordinates, with up to
+four OpenMP workers for large batches. A build without OpenMP executes
+the same loop serially. Each pair holds a shift and 32 binary ID deltas.
+
+For capacities through 65,536, only the first 16 deltas are needed at
+offset zero. The engine keeps the seeds and checks the last global ID
+of every validated range. The first launch reaching ID 65,536 or higher
+prepares all deltas and queues a replacement upload and expansion on that
+launch's stream. The host buffer then lives with the engine. Subsequent
+launches reuse the full table. Both cases give the same 32-bit draws.
 
 Box–Muller consumes two coordinates for each pair of Gaussian draws. For an
 odd horizon the engine requests one extra Sobol dimension, since the final

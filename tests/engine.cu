@@ -302,6 +302,8 @@ int main() {
     test_batch();
     for (int steps : {1, 2, 17, 65, 252, 1000})
         test_paths(24576, steps, (1u << 24) - 16384, true);
+    test_paths(257, 65, 65536 - 127);
+    test_paths(257, 65, 65536, true);
     test_paths(24576, 65, 0);
     test_paths(24576, 252, 0);
     test_paths(16385, 129, 0);

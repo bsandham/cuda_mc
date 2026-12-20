@@ -24,7 +24,9 @@ can impose a smaller limit.
 Each call takes `(PathRange range, Process process, Moments* out, cudaStream_t stream)`.
 `PathRange{first, count}` selects `count` consecutive global IDs starting at
 `first`. The count must be positive and within capacity. The last ID may
-be 4,294,967,295. A range cannot wrap.
+be 4,294,967,295. A range cannot wrap. With capacity at most 65,536,
+the first range reaching ID 65,536 or higher also prepares the remaining
+Sobol directions and uploads the complete table on the supplied stream.
 
 | Method | Output per seed | Increment order |
 |---|---|---|
