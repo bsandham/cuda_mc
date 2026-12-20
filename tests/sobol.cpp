@@ -20,7 +20,9 @@ int main() {
     }
     std::mt19937 random(42);
     for (auto seed : {0ULL, 0x917354b601234567ULL, ~0ULL}) {
-        for (int steps : {1, 2, 3, 252, 999, 1000}) {
+        // Odd horizons 7/17/65 have pair counts 4/9/33, straddling the
+        // four-steps-per-Quad grouping.
+        for (int steps : {1, 2, 3, 7, 17, 65, 252, 999, 1000}) {
             const auto table = cuda_mc::detail::prepare(steps, seed);
             const unsigned dims = steps + (steps % 2);
             // The second coordinate of the last pair affects the Gaussian even
