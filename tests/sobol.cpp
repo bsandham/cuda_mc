@@ -2,6 +2,7 @@
 #include <sobol/path_net.hpp>
 #include <bit>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 
@@ -16,6 +17,25 @@ int main() {
         if (!rejected) {
             std::fprintf(stderr, "prepare(%d) did not throw\n", steps);
             return 1;
+        }
+    }
+    // An odd horizon prepares the same table as the next even horizon:
+    // Box-Muller consumes both coordinates of the final pair even when
+    // the process never sees the second increment, so prepare() rounds
+    // the dimension count up (dims = 2 * ((steps + 1) / 2)). Pin that
+    // the rounding is exact, not an extra zeroed or shifted pair.
+    for (auto seed : {42ULL, ~0ULL}) {
+        for (int odd : {1, 65, 251, 999}) {
+            const auto odd_table = cuda_mc::detail::prepare(odd, seed);
+            const auto even_table = cuda_mc::detail::prepare(odd + 1, seed);
+            if (odd_table.size() != even_table.size() ||
+                std::memcmp(odd_table.data(), even_table.data(),
+                            odd_table.size() * sizeof(odd_table[0])) != 0) {
+                std::fprintf(stderr,
+                             "prepare(%d) table differs from prepare(%d)\n",
+                             odd, odd + 1);
+                return 1;
+            }
         }
     }
     const std::vector<std::uint64_t> seeds{42, 0, 17, ~0ULL, 42};
