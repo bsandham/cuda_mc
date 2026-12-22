@@ -38,6 +38,32 @@ int main() {
             }
         }
     }
+    // prepare() is a pure function of (steps, seed): the same seed twice
+    // gives a byte-identical table (replicated-seed reproducibility relies
+    // on it), and different seeds move at least one shift, so replicas are
+    // genuinely different scrambles rather than copies.
+    for (int steps : {1, 65, 252}) {
+        const auto first = cuda_mc::detail::prepare(steps, 42);
+        const auto again = cuda_mc::detail::prepare(steps, 42);
+        if (first.size() != again.size() ||
+            std::memcmp(first.data(), again.data(),
+                        first.size() * sizeof(first[0])) != 0) {
+            std::fprintf(stderr, "prepare(%d, 42) is not deterministic\n", steps);
+            return 1;
+        }
+        for (auto seed : {0ULL, 1ULL, ~0ULL}) {
+            const auto other = cuda_mc::detail::prepare(steps, seed);
+            bool shift_differs = false;
+            for (unsigned p = 0; p < first.size(); ++p)
+                shift_differs = shift_differs || other[p].shift != first[p].shift;
+            if (!shift_differs) {
+                std::fprintf(stderr,
+                             "prepare(%d) seed %llu shifts match seed 42\n",
+                             steps, (unsigned long long)seed);
+                return 1;
+            }
+        }
+    }
     const std::vector<std::uint64_t> seeds{42, 0, 17, ~0ULL, 42};
     for (unsigned last : {65535u, 65536u, ~0u}) {
         const auto batch = cuda_mc::detail::prepare(251, seeds.data(), seeds.size(), last);
