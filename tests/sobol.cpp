@@ -64,6 +64,34 @@ int main() {
             }
         }
     }
+    // Affine-basis identities at the extreme ids: reconstruction
+    // (shift XOR delta[b] for each set bit b of the id) must match the
+    // PathNet cursor at id 0, at every single-bit id 1u<<b -- the high
+    // bits b >= 8 are the ones a short table or a truncated delta array
+    // would get wrong -- and at ~0u, where all 32 deltas combine.
+    {
+        const auto table = cuda_mc::detail::prepare(65, 42);
+        const sobol::PathNet net(66, 42, sobol::Scramble::LinearMatrixShift);
+        sobol::PathNet::Cursor cpu(net);
+        std::vector<unsigned> ids{0u, ~0u};
+        for (unsigned b = 0; b < 32; ++b) ids.push_back(1u << b);
+        for (unsigned id : ids) {
+            cpu.seek_block(id / sobol::W * sobol::W);
+            for (unsigned d = 0; d < 66; d += 2) {
+                const auto& basis = table[d / 2];
+                auto pair = basis.shift;
+                for (auto bits = id; bits; bits &= bits - 1)
+                    pair ^= basis.delta[std::countr_zero(bits)];
+                if (unsigned(pair) != cpu.words(d)[id % sobol::W] ||
+                    unsigned(pair >> 32) != cpu.words(d + 1)[id % sobol::W]) {
+                    std::fprintf(stderr,
+                                 "basis identity mismatch at id=%u pair=%u\n",
+                                 id, d / 2);
+                    return 1;
+                }
+            }
+        }
+    }
     const std::vector<std::uint64_t> seeds{42, 0, 17, ~0ULL, 42};
     for (unsigned last : {65535u, 65536u, ~0u}) {
         const auto batch = cuda_mc::detail::prepare(251, seeds.data(), seeds.size(), last);
