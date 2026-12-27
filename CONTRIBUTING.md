@@ -28,6 +28,24 @@ changing header comments. Edit this guide in the root `CONTRIBUTING.md`
 and the walk in `examples/walk.cu`. The site includes both directly.
 Add new pages to `properdocs.yml`. Leave `docs/api/` and `site/` untracked.
 
+## No CUDA toolkit
+
+With a sibling Sobol checkout at `../sobol`, you can still check the
+CPU table preparation. You need GCC 13 or 14: the Sobol headers use
+C++23 and `<experimental/simd>`.
+
+```sh
+g++ -std=c++23 -O2 -I include -I ../sobol/src tests/sobol.cpp \
+  src/prepare.cpp -o /tmp/test_cuda_mc_sobol && /tmp/test_cuda_mc_sobol
+```
+
+The sibling checkout supplies headers only. This route bypasses CMake
+and FetchContent entirely, so it does not use the pinned Sobol 0.5.0
+archive that CMake downloads. Without `-fopenmp`, batch preparation
+runs serially, which is fine for this test. The check covers
+`src/prepare.cpp` and table parity only: it compiles no kernels and
+runs nothing on a GPU.
+
 ## Toolkit available, no GPU
 
 Use CMake 3.25+, GCC 13 or 14 with C++23 and `<experimental/simd>`,
