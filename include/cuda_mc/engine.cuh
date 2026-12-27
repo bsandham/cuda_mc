@@ -226,6 +226,8 @@ class Engine {
         if (slots > std::numeric_limits<int>::max() / segments)
             throw std::invalid_argument("Too many partial summaries");
 
+        detail::validate_horizon(steps);
+
         // Devices without stream-ordered allocations need the full table up front.
         int lazy = 0;
         if (capacity <= 65536) {

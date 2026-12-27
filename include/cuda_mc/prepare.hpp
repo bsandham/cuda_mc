@@ -12,6 +12,8 @@ namespace cuda_mc::detail {
 // at path zero, delta[b] the XOR delta for path-ID bit b.
 using Basis = sobol::PathBasis;
 
+void validate_horizon(int steps);
+
 // Prepare the Sobol basis tables for `count` replicas.
 //
 // `steps` is the horizon in time steps and must lie in [1, 1000];
