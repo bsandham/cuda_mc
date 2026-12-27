@@ -99,11 +99,12 @@ __device__ inline Moments balanced(double value) {
 
 constexpr unsigned threads = 128;
 
-template<int N, bool Wide, bool BlockSummary, class Process>
-__global__ void simulate(PathRange range, unsigned steps, const Quad* table,
+template<int N, unsigned Rows, bool BlockSummary, class Process>
+__global__ void simulate(PathRange range, unsigned steps, const Quad* table, const Quad* high,
                          Process process, Moments* partials, int stride) {
     // Each grid row uses a different scrambled net over the same IDs.
     table += std::size_t(blockIdx.y) * ((steps + 3) / 4);
+    if constexpr (Rows > 2) high += std::size_t(blockIdx.y) * ((steps + 3) / 4);
     partials += std::size_t(blockIdx.y) * N * stride;
     const unsigned warp = (blockIdx.x * threads + threadIdx.x) / 32;
     const unsigned per_warp = BlockSummary ? 32 : max_tile;
@@ -124,7 +125,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
         // Poll every 64 steps, then drain without votes after the final refill.
         if (live) {
             const unsigned end = next < count ? min(age + poll, steps) : steps;
-            const bool stopped = advance<Wide>(table, id, age, end, process, state);
+            const bool stopped = advance<Rows>(table, high, id, age, end, process, state);
             if (stopped || age == steps) {
                 const auto values = process.finish(id, state, age, stopped);
                 if constexpr (!BlockSummary) {
@@ -198,11 +199,12 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table,
 class Engine {
     int capacity_, outputs_, replicas_;
     unsigned steps_;
-    // A short launch may still start at a high global ID. Retain the seeds
-    // until the first such launch, then keep its asynchronous upload alive.
+    // Empty seeds mean both halves were allocated together at construction.
+    // Otherwise keep the upload source alive for asynchronous or captured use.
     std::vector<std::uint64_t> seeds_;
     std::vector<detail::Basis> wide_upload_;
     std::unique_ptr<detail::Quad, decltype(&cudaFree)> table_{nullptr, cudaFree};
+    std::unique_ptr<detail::Quad, decltype(&cudaFree)> upper_{nullptr, cudaFree};
     float2* bridge_;
     Moments* partials_;
     void* scratch_;
@@ -224,51 +226,78 @@ class Engine {
         if (slots > std::numeric_limits<int>::max() / segments)
             throw std::invalid_argument("Too many partial summaries");
 
-        const auto host = detail::prepare(steps, seeds, replicas, unsigned(capacity - 1));
-        if (capacity <= 65536) seeds_.assign(seeds, seeds + replicas);
-        const std::size_t quads = (steps_ + 3) / 4;
-        const auto size = quads * replicas * sizeof(detail::Quad);
+        // Devices without stream-ordered allocations need the full table up front.
+        int lazy = 0;
+        if (capacity <= 65536) {
+            int device;
+            detail::check(cudaGetDevice(&device));
+            detail::check(cudaDeviceGetAttribute(&lazy, cudaDevAttrMemoryPoolsSupported, device));
+        }
+        const auto host = detail::prepare(steps, seeds, replicas, lazy ? 65535u : ~0u);
+        if (lazy) seeds_.assign(seeds, seeds + replicas);
+        const auto tables = table_count() * (lazy ? 1 : 2);
         const auto weights = (steps * sizeof(float2) + 255) & ~std::size_t(255);
         const auto upload = host.size() * sizeof(detail::Basis);
-        const auto prefix = (sizeof(Moments) * segments * slots + 255) & ~std::size_t(255);
+        // A single summary writes straight to out. Replicated engines always
+        // use segmented reduction, even when the caller requests one payoff.
+        const auto prefix = slots == 1 ? 0 :
+            (sizeof(Moments) * segments * slots + 255) & ~std::size_t(255);
         Moments* unused = nullptr;
-        detail::check(cub::DeviceReduce::Reduce(nullptr, bytes_, unused, unused,
-                                                slots, detail::Merge<>{}, Moments{}));
-        if (segments > 1) {
+        if (slots > 1 && replicas == 1)
+            detail::check(cub::DeviceReduce::Reduce(nullptr, bytes_, unused, unused,
+                                                    slots, detail::Merge<>{}, Moments{}));
+        if (slots > 1 && segments > 1) {
             std::size_t bytes = 0;
             detail::check(detail::reduce_batch(nullptr, bytes, unused, unused, slots, segments, nullptr));
             bytes_ = std::max(bytes_, bytes);
         }
         detail::Quad* data;
-        detail::check(cudaMalloc(&data, size + weights + std::max(prefix + bytes_, upload)));
+        detail::check(cudaMalloc(&data, tables * sizeof(*data) + weights +
+                                  std::max(prefix + bytes_, upload)));
         table_.reset(data);
-        bridge_ = reinterpret_cast<float2*>(data + quads * replicas);
+        bridge_ = reinterpret_cast<float2*>(data + tables);
         partials_ = reinterpret_cast<Moments*>(reinterpret_cast<unsigned char*>(bridge_) + weights);
         scratch_ = reinterpret_cast<unsigned char*>(partials_) + prefix;
-        expand_basis(host, nullptr);
+        expand_basis(host, data, nullptr);
         detail::check(cudaStreamSynchronize(nullptr));
     }
 
-    void expand_basis(const std::vector<detail::Basis>& host, cudaStream_t stream) {
-        // The launch and any earlier uses of the workspace are stream ordered.
+    std::size_t table_count() const {
+        return std::size_t((steps_ + 3) / 4) * replicas_;
+    }
+
+    void expand_basis(const std::vector<detail::Basis>& host, detail::Quad* dest,
+                      cudaStream_t stream) {
+        // Upload and reduction use the same workspace in stream order.
         auto* basis = reinterpret_cast<detail::Basis*>(partials_);
         detail::check(cudaMemcpyAsync(basis, host.data(), host.size() * sizeof(*basis),
                                       cudaMemcpyHostToDevice, stream));
-        const auto quads = (steps_ + 3) / 4;
-        detail::expand<<<dim3(4 * quads, replicas_), 256, 0, stream>>>(
-            basis, steps_, table_.get(), bridge_);
+        const bool upgrade = dest != table_.get();
+        const dim3 grid(2 * ((steps_ + 3) / 4), replicas_, seeds_.empty() ? 2 : 1);
+        detail::expand<<<grid, 256, 0, stream>>>(
+            basis, steps_, dest, upgrade ? nullptr : bridge_, upgrade ? 2 : 0);
         detail::check(cudaGetLastError());
     }
 
-    void ensure_full_basis(cudaStream_t stream) {
+    detail::Quad* upper_table(cudaStream_t stream) {
+        if (seeds_.empty()) return table_.get() + table_count();
+        if (upper_) return upper_.get();
         if (wide_upload_.empty())
             wide_upload_ = detail::prepare(steps_, seeds_.data(), seeds_.size(), ~0u);
         cudaStreamCaptureStatus capture;
         detail::check(cudaStreamIsCapturing(stream, &capture));
-        expand_basis(wide_upload_, stream);
-        // A captured upload need not execute. Keep ordinary launches independent
-        // of whether the graph is ever replayed.
-        if (capture == cudaStreamCaptureStatusNone) seeds_.clear();
+        detail::Quad* high;
+        detail::check(cudaMallocAsync(&high, table_count() * sizeof(*high), stream));
+        try {
+            expand_basis(wide_upload_, high, stream);
+        } catch (...) {
+            cudaFreeAsync(high, stream);
+            throw;
+        }
+        // A captured allocation belongs to the graph. It may never execute,
+        // so only cache the pointer from an ordinary launch.
+        if (capture == cudaStreamCaptureStatusNone) upper_.reset(high);
+        return high;
     }
 
 public:
@@ -309,8 +338,6 @@ public:
         if (!out || range.count < 1 || range.count > capacity_ ||
             range.first > ~0u - unsigned(range.count - 1))
             throw std::invalid_argument("Invalid output or path range");
-        if (!seeds_.empty() && range.first + unsigned(range.count - 1) >= 65536)
-            ensure_full_basis(stream);
         const int n = summaries(range.count);
         if (n == 1) {
             dispatch<N, true>(range, process, out, 1, 1, stream);
@@ -340,15 +367,22 @@ private:
     template<int N, bool BlockSummary, class Process>
     void dispatch(PathRange range, const Process& process, Moments* dest, int blocks,
                   int stride, cudaStream_t stream) {
-        // Only row zero contains the shift, so row three contributes
-        // zero if every path ID fits in three bytes.
         const dim3 grid(blocks, replicas_);
-        if (range.first + unsigned(range.count - 1) < (1u << 24))
-            detail::simulate<N, false, BlockSummary><<<grid, detail::threads, 0, stream>>>(
-                range, steps_, table_.get(), process, dest, stride);
-        else
-            detail::simulate<N, true, BlockSummary><<<grid, detail::threads, 0, stream>>>(
-                range, steps_, table_.get(), process, dest, stride);
+        const auto last = range.first + unsigned(range.count - 1);
+        if (last < 65536) {
+            detail::simulate<N, 2, BlockSummary><<<grid, detail::threads, 0, stream>>>(
+                range, steps_, table_.get(), nullptr, process, dest, stride);
+        } else {
+            auto* high = upper_table(stream);
+            if (last < (1u << 24))
+                detail::simulate<N, 3, BlockSummary><<<grid, detail::threads, 0, stream>>>(
+                    range, steps_, table_.get(), high, process, dest, stride);
+            else
+                detail::simulate<N, 4, BlockSummary><<<grid, detail::threads, 0, stream>>>(
+                    range, steps_, table_.get(), high, process, dest, stride);
+            // Pair a graph-owned allocation with a free after its last reader.
+            if (!seeds_.empty() && !upper_) detail::check(cudaFreeAsync(high, stream));
+        }
         detail::check(cudaGetLastError());
     }
 };

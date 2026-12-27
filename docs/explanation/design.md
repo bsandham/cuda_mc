@@ -8,20 +8,21 @@ coding. The CPU prepares ordered batches of packed coordinates, with up to
 four OpenMP workers for large batches. A build without OpenMP executes
 the same loop serially. Each pair holds a shift and 32 binary ID deltas.
 
-For capacities through 65,536, only the first 16 deltas are needed at
-offset zero. The engine keeps the seeds and checks the last global ID
-of every validated range. The first launch reaching ID 65,536 or higher
-prepares all deltas and queues a replacement upload and expansion on that
-launch's stream. The host buffer then lives with the engine. Subsequent
-launches reuse the full table. Both cases give the same 32-bit draws.
+The engine splits the four bytes of a path ID into two halves. Each half
+uses 8 KiB of lookup storage per seed for every group of four steps. With
+stream-ordered allocation support and capacity up to 65,536, construction
+prepares only the low half. The engine retains the seeds for the first
+range that reaches ID 65,536. That launch allocates and fills the upper
+half on its stream. Ordinary launches reuse it thereafter. Larger engines
+and devices without memory pool support prepare both halves at construction.
 
 Box–Muller consumes two coordinates for each pair of Gaussian draws. For an
 odd horizon the engine requests one extra Sobol dimension, since the final
 increment still depends on both coordinates.
 
-The GPU expands the records into four byte lookups, each packing four
-dimensions. Every group of four steps uses 16 KiB of table storage per seed.
-When the whole range is below 2²⁴, three lookups suffice. For a complete
+Each lookup returns four dimensions. The last global ID of a launch
+selects two lookups below 2¹⁶, three below 2²⁴, or four otherwise.
+For a complete
 eight-step group the kernel computes four Box–Muller pairs together.
 Unused draws never reach the callbacks.
 

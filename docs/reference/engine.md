@@ -24,9 +24,19 @@ can impose a smaller limit.
 Each call takes `(PathRange range, Process process, Moments* out, cudaStream_t stream)`.
 `PathRange{first, count}` selects `count` consecutive global IDs starting at
 `first`. The count must be positive and within capacity. The last ID may
-be 4,294,967,295. A range cannot wrap. With capacity at most 65,536,
-the first range reaching ID 65,536 or higher also prepares the remaining
-Sobol directions and uploads the complete table on the supplied stream.
+be 4,294,967,295. A range cannot wrap.
+
+On devices with memory pool support, engines with capacity at most 65,536
+defer half the lookup storage. The first range reaching ID 65,536 or higher
+requests another `8192 × ceil(steps / 4) × seeds` bytes on the supplied
+stream. Allow for this allocation even if construction succeeded. Larger
+engines and devices without pool support allocate both halves up front.
+
+Capturing that first high-ID launch adds allocation and free nodes to the
+graph. The graph owns that storage during replay. It cannot be cloned,
+nested as a child, or instantiated more than once concurrently. If you need
+those operations, run a high-ID range outside capture first and synchronise
+the stream. Keep the engine alive through every replay.
 
 | Method | Output per seed | Increment order |
 |---|---|---|
@@ -42,7 +52,8 @@ Launches enqueue work. Serialise calls sharing an engine, for example by
 using the same stream. Keep the engine, result storage and any buffers used
 by the callbacks alive through completion. Pass `nullptr` for the default stream.
 Check the return from `cudaStreamSynchronize(stream)` before reading results on
-the host. Invalid arguments throw `std::invalid_argument`. The engine reports
+the host. If a launch throws after enqueuing work, drain the stream before
+destroying the engine or its buffers. Invalid arguments throw `std::invalid_argument`. The engine reports
 detected CUDA errors as `std::runtime_error`.
 
 ## Device callbacks

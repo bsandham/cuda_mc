@@ -115,16 +115,18 @@ also avoids storing a 504 MiB matrix of floats for the standard walk.
 
 For each pair of dimensions the CPU still probes the shift and 32 bit
 contributions. The GPU expands four 256-entry rows by XOR. This cuts
-the 252-step upload from 1,032,192 to 33,264 bytes. Device lookup storage
-remains 1,032,192 bytes at this horizon. Construction borrows reduction
+the 252-step upload from 1,032,192 to 33,264 bytes. The full lookup table
+uses 1,032,192 bytes at this horizon. The [split layout](design.md#why-a-path-keeps-its-draws)
+can start with 516,096 bytes. Construction borrows reduction
 storage for the basis and synchronises before returning.
 
 ### Lookup, Gaussian transform and scheduling
 
 Following [CUDA memory access guidance](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/),
 two consecutive pairs occupy one aligned 128-bit entry. For ranges below
-2²⁴ the fourth byte always contributes zero. SM 89 disassembly shows
-six 128-bit loads for eight full steps in the narrow loop. The original
+2²⁴ the fourth byte always contributes zero. For IDs below 2¹⁶ the third
+byte also contributes zero. The original three-row kernel used six 128-bit
+loads for eight full steps on SM 89. The original
 issued four 64-bit loads per two steps. These are instruction counts.
 Actual memory transactions depend on lane addresses and cache behaviour.
 

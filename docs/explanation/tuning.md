@@ -123,7 +123,9 @@ The same-build separate comparator measured 0.8980, 1.3445 and 3.3778
 ms. Across the three sizes, the largest mean difference was 1.08e−18
 and the largest relative M2 difference was 4.57e−16. The small-grid
 advantage decreases as a single seed fills the GPU. With 32 seeds and
-252 steps the expanded tables alone use 31.5 MiB.
+252 steps the full tables alone use 31.5 MiB. The
+[split layout](design.md#why-a-path-keeps-its-draws) uses 15.75 MiB
+until the upper half is needed on eligible engines.
 
 ## Combined results and external reference
 

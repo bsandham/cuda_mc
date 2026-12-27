@@ -35,7 +35,7 @@ uint2 reference(const gpu::detail::Basis& basis, unsigned id) {
 __global__ void sample(const gpu::detail::Quad* table, uint2* words, float2* normals) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned id = i * 0x9e3779b9u;
-    const auto w = gpu::detail::words<true>(table[(i % 500) / 2], id);
+    const auto w = gpu::detail::words<4>(table, table + 250, (i % 500) / 2, id);
     words[i] = i % 2 ? uint2{w.z, w.w} : uint2{w.x, w.y};
     normals[i] = gpu::detail::normal_pair(words[i]);
 }
@@ -58,10 +58,10 @@ void test_samples() {
 
     const auto host = gpu::detail::prepare(1000, seed);
     Buffer<gpu::detail::Basis> basis(500);
-    Buffer<gpu::detail::Quad> table(250);
+    Buffer<gpu::detail::Quad> table(500);
     std::copy(host.begin(), host.end(), basis.data);
     Buffer<float2> bridge(1000);
-    gpu::detail::expand<<<1000, 256>>>(basis.data, 1000, table.data, bridge.data);
+    gpu::detail::expand<<<dim3(500, 1, 2), 256>>>(basis.data, 1000, table.data, bridge.data);
     constexpr unsigned draws = 1 << 18;
     Buffer<uint2> words(draws);
     Buffer<float2> normals(draws);
@@ -243,6 +243,37 @@ struct Scalar : Paired {
     __device__ float finish(unsigned, float x, unsigned, bool) const { return x; }
 };
 
+// Capture the first high-ID launch before the ordinary stream has a high
+// table. Neither capture nor replay may change which table later calls use.
+void test_captured_upgrade() {
+    constexpr gpu::PathRange high{65535, 129};
+    gpu::Engine engine(65536, 17, seed), reference(65537, 17, seed);
+    Buffer<gpu::Moments> out(3);
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    reference.launch(high, Scalar{}, out.data, stream);
+    check(cudaStreamSynchronize(stream));
+    cudaGraph_t graph;
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    engine.launch(high, Scalar{}, out.data + 1, stream);
+    check(cudaStreamEndCapture(stream, &graph));
+    cudaGraphExec_t exec;
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    engine.launch(high, Scalar{}, out.data + 2, stream);
+    for (int i = 0; i < 2; ++i) {
+        check(cudaMemsetAsync(out.data + 1, 0, sizeof(gpu::Moments), stream));
+        check(cudaGraphLaunch(exec, stream));
+        check(cudaStreamSynchronize(stream));
+        for (int j : {1, 2}) {
+            REQUIRE(out[j].count == high.count);
+            REQUIRE(out[j].mean == out[0].mean && out[j].m2 == out[0].m2);
+        }
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaGraphDestroy(graph));
+    check(cudaStreamDestroy(stream));
+}
+
 void test_replicas() {
     const std::vector<std::uint64_t> seeds{seed, 0, ~0ULL, seed};
     constexpr unsigned width = 2;
@@ -274,6 +305,18 @@ void test_replicas() {
             REQUIRE(grouped[0].mean != grouped[width].mean);
         }
     }
+    // A larger capacity prepares both planes together for every seed. Compare
+    // it with the upgraded short engine across the 24-bit boundary.
+    auto eager = gpu::Engine::replicated(65537, 65, seeds, width);
+    Buffer<gpu::Moments> full(width * seeds.size());
+    const gpu::PathRange boundary{(1u << 24) - 64, 129};
+    engine.launch_batch<width>(boundary, Paired{}, grouped.data, stream);
+    eager.launch_batch<width>(boundary, Paired{}, full.data, stream);
+    check(cudaStreamSynchronize(stream));
+    for (unsigned j = 0; j < width * seeds.size(); ++j) {
+        REQUIRE(full[j].count == boundary.count && grouped[j].count == boundary.count);
+        REQUIRE(full[j].mean == grouped[j].mean && full[j].m2 == grouped[j].m2);
+    }
     // Reuse a portfolio workspace for one result per seed on the refill path.
     engine.launch({0, 32769}, Scalar{}, grouped.data, stream);
     check(cudaStreamSynchronize(stream));
@@ -298,6 +341,7 @@ void test_replicas() {
 
 int main() {
     test_replicas();
+    test_captured_upgrade();
     test_samples();
     test_batch();
     for (int steps : {1, 2, 17, 65, 252, 1000})

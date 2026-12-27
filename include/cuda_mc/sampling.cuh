@@ -5,9 +5,10 @@
 
 namespace cuda_mc::detail {
 
-// Two Box-Muller pairs per aligned load. The last pair can be padding.
+// Four dimensions per aligned load. Store the low and high halves of
+// the path ID in separate arrays so the low half can stand alone.
 struct Quad {
-    uint4 rows[4][256];
+    uint4 rows[2][256];
 };
 
 __device__ inline std::uint64_t expand_byte(const Basis& basis, unsigned row, unsigned i) {
@@ -18,11 +19,12 @@ __device__ inline std::uint64_t expand_byte(const Basis& basis, unsigned row, un
     return bits;
 }
 
-static __global__ void expand(const Basis* basis, unsigned steps, Quad* table, float2* bridge) {
+static __global__ void expand(const Basis* basis, unsigned steps, Quad* table,
+                              float2* bridge, unsigned first_row = 0) {
     // All paths use the same conditional weights. Compute them once with
     // the original device arithmetic, in the existing setup launch.
     const unsigned age = blockIdx.x * blockDim.x + threadIdx.x;
-    if (blockIdx.y == 0 && age < steps) {
+    if (bridge && blockIdx.z == 0 && blockIdx.y == 0 && age < steps) {
         if (age == 0) bridge[0] = {sqrtf(float(steps)), 0.f};
         else {
             const float inv = 1.f / float(steps - age + 1);
@@ -31,23 +33,25 @@ static __global__ void expand(const Basis* basis, unsigned steps, Quad* table, f
     }
     const unsigned pairs = (steps + 1) / 2;
     basis += std::size_t(blockIdx.y) * pairs;
-    table += std::size_t(blockIdx.y) * ((pairs + 1) / 2);
-    const unsigned row = blockIdx.x % 4;
-    const unsigned q = blockIdx.x / 4;
+    // A full setup uses two grid planes. A later upgrade writes only
+    // the upper half into its own allocation.
+    table += (std::size_t(blockIdx.z) * gridDim.y + blockIdx.y) * ((pairs + 1) / 2);
+    const unsigned row = first_row + 2 * blockIdx.z + blockIdx.x % 2;
+    const unsigned q = blockIdx.x / 2;
     const unsigned i = threadIdx.x;
     const auto a = expand_byte(basis[2 * q], row, i);
     const auto b = 2 * q + 1 < pairs ? expand_byte(basis[2 * q + 1], row, i) : 0;
-    table[q].rows[row][i] = make_uint4(unsigned(a), unsigned(a >> 32),
-                                       unsigned(b), unsigned(b >> 32));
+    table[q].rows[row % 2][i] = make_uint4(unsigned(a), unsigned(a >> 32),
+                                           unsigned(b), unsigned(b >> 32));
 }
 
-template<bool Wide>
-__device__ inline uint4 words(const Quad& quad, unsigned id) {
-    const auto& row = quad.rows;
+template<unsigned Rows>
+__device__ inline uint4 words(const Quad* low, const Quad* high, unsigned q, unsigned id) {
+    const auto& row = low[q].rows;
     const uint4 a = row[0][id & 255], b = row[1][(id >> 8) & 255];
-    const uint4 c = row[2][(id >> 16) & 255];
-    uint4 d{};
-    if constexpr (Wide) d = row[3][id >> 24];
+    uint4 c{}, d{};
+    if constexpr (Rows >= 3) c = high[q].rows[0][(id >> 16) & 255];
+    if constexpr (Rows == 4) d = high[q].rows[1][id >> 24];
     return {a.x ^ b.x ^ c.x ^ d.x, a.y ^ b.y ^ c.y ^ d.y,
             a.z ^ b.z ^ c.z ^ d.z, a.w ^ b.w ^ c.w ^ d.w};
 }
@@ -84,13 +88,13 @@ __device__ inline float2 normal_pair(uint2 w) {
 
 // Refill intervals are multiples of eight. Issue independent lookups
 // together, but call the model in order and never step past a stop.
-template<bool Wide, class Process, class State>
-__device__ inline bool advance(const Quad* table, unsigned id, unsigned& age, unsigned end,
-                               Process& process, State& state) {
+template<unsigned Rows, class Process, class State>
+__device__ inline bool advance(const Quad* table, const Quad* high, unsigned id, unsigned& age,
+                               unsigned end, Process& process, State& state) {
     bool stopped = false;
     while (age + 8 <= end) {
-        const uint4 a = words<Wide>(table[age / 4], id);
-        const uint4 b = words<Wide>(table[age / 4 + 1], id);
+        const uint4 a = words<Rows>(table, high, age / 4, id);
+        const uint4 b = words<Rows>(table, high, age / 4 + 1, id);
         const float2 z[] = {normal_pair({a.x, a.y}), normal_pair({a.z, a.w}),
                             normal_pair({b.x, b.y}), normal_pair({b.z, b.w})};
         #pragma unroll
@@ -103,7 +107,7 @@ __device__ inline bool advance(const Quad* table, unsigned id, unsigned& age, un
         if (stopped) break;
     }
     while (!stopped && age < end) {
-        const uint4 w = words<Wide>(table[age / 4], id);
+        const uint4 w = words<Rows>(table, high, age / 4, id);
         const float2 z = normal_pair(age & 2 ? uint2{w.z, w.w} : uint2{w.x, w.y});
         stopped = process.step(state, age++, z.x);
         if (!stopped && age < end) stopped = process.step(state, age++, z.y);
