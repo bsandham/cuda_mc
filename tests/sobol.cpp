@@ -95,15 +95,38 @@ int main() {
     const std::vector<std::uint64_t> seeds{42, 0, 17, ~0ULL, 42};
     for (unsigned last : {65535u, 65536u, ~0u}) {
         const auto batch = cuda_mc::detail::prepare(251, seeds.data(), seeds.size(), last);
-        if (batch.size() != 126 * seeds.size()) return 1;
+        if (batch.size() != 126 * seeds.size()) {
+            std::fprintf(stderr,
+                         "batch prepare last=%u size %zu, expected %zu\n",
+                         last, batch.size(), 126 * seeds.size());
+            return 1;
+        }
         for (unsigned r = 0; r < seeds.size(); ++r) {
             const auto full = cuda_mc::detail::prepare(251, seeds[r]);
             for (unsigned p = 0; p < full.size(); ++p) {
                 const auto& pair = batch[126 * r + p];
-                if (pair.shift != full[p].shift) return 1;
-                for (unsigned bit = 0; bit < 32; ++bit)
-                    if (pair.delta[bit] != (bit < 16 || last >= 65536 ? full[p].delta[bit] : 0))
+                if (pair.shift != full[p].shift) {
+                    std::fprintf(stderr,
+                                 "batch prepare last=%u replica=%u pair=%u "
+                                 "shift %llu, expected %llu\n",
+                                 last, r, p,
+                                 (unsigned long long)pair.shift,
+                                 (unsigned long long)full[p].shift);
+                    return 1;
+                }
+                for (unsigned bit = 0; bit < 32; ++bit) {
+                    const auto expected =
+                        bit < 16 || last >= 65536 ? full[p].delta[bit] : 0;
+                    if (pair.delta[bit] != expected) {
+                        std::fprintf(stderr,
+                                     "batch prepare last=%u replica=%u "
+                                     "pair=%u bit=%u delta %llu, expected %llu\n",
+                                     last, r, p, bit,
+                                     (unsigned long long)pair.delta[bit],
+                                     (unsigned long long)expected);
                         return 1;
+                    }
+                }
             }
         }
     }
