@@ -31,7 +31,7 @@ struct Moments {
 
 namespace detail {
 
-// A warp never owns more than this many paths, including refills.
+// A refill warp owns at most this many paths, including refills.
 constexpr unsigned max_tile = 128;
 struct Reciprocals {
     double value[max_tile + 1];
@@ -53,7 +53,7 @@ struct Merge {
         if constexpr (WithinTile) weight = b.count * reciprocals.value[count];
         else
 #endif
-            weight = double(b.count) / count;
+            weight = a.count == b.count ? 0.5 : double(b.count) / count;
         return {a.mean + delta * weight,
                 a.m2 + b.m2 + delta * delta * a.count * weight, count};
     }
@@ -82,22 +82,59 @@ constexpr int small_range = 1 << 15;
 
 constexpr unsigned poll = 64;
 
-__device__ inline Moments balanced(double value) {
+__device__ inline Moments balanced(double value, double m2 = 0, unsigned per_lane = 1) {
     // Each stage combines two groups of the same size. The mean weight
     // is exactly 1/2, and the cross term in M2 is size * delta^2 / 2.
-    double m2 = 0;
     #pragma unroll
     for (int size = 1; size < 32; size *= 2) {
         const double other = __shfl_down_sync(~0u, value, size);
         const double other_m2 = __shfl_down_sync(~0u, m2, size);
         const double delta = other - value;
         value += delta * 0.5;
-        m2 += other_m2 + delta * delta * (0.5 * size);
+        m2 += other_m2 + delta * delta * (0.5 * size * per_lane);
     }
-    return {value, m2, 32};
+    return {value, m2, 32 * per_lane};
 }
 
 constexpr unsigned threads = 128;
+
+// Short paths finish before the first refill poll. Give each lane four
+// groups of four paths so a single warp reduction covers 512 samples.
+constexpr int short_tile = 512;
+
+template<unsigned Rows, class Process>
+__global__ void simulate_short(PathRange range, unsigned steps, const Quad* table, const Quad* high,
+                               Process process, Moments* partials, int stride) {
+    const unsigned warp = (blockIdx.x * threads + threadIdx.x) / 32;
+    if (warp >= unsigned(stride)) return;
+    const auto offset = std::size_t(blockIdx.y) * ((steps + 3) / 4);
+    const unsigned first = range.first + warp * short_tile + threadIdx.x % 32;
+    double mean = 0, m2 = 0;
+    #pragma unroll 1
+    for (int group = 0; group < 4; ++group) {
+        double v[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned id = first + 32 * (4 * group + i);
+            auto state = process.start(id);
+            unsigned age = 0;
+            const bool stopped = advance<Rows>(table + offset, high + offset, id, age, steps,
+                                                process, state);
+            v[i] = process.finish(id, state, age, stopped);
+        }
+        // Merge equal-sized pairs, then add the group using Welford's
+        // update with weight four. Keep the second moment centred.
+        const double a = v[1] - v[0], b = v[3] - v[2];
+        const double x = v[0] + 0.5 * a, y = v[2] + 0.5 * b;
+        const double d = y - x;
+        const double avg = x + d * 0.5;
+        const double delta = avg - mean;
+        mean += delta * reciprocals.value[group + 1];
+        m2 += 0.5 * (a * a + b * b) + d * d + 4 * delta * (avg - mean);
+    }
+    const Moments result = balanced(mean, m2, short_tile / 32);
+    if (threadIdx.x % 32 == 0) partials[std::size_t(blockIdx.y) * stride + warp] = result;
+}
 
 template<int N, unsigned Rows, bool BlockSummary, class Process>
 __global__ void simulate(PathRange range, unsigned steps, const Quad* table, const Quad* high,
@@ -114,7 +151,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table, con
     const unsigned count = offset < unsigned(range.count)
         ? min(per_warp, unsigned(range.count) - offset) : 0;
     const unsigned first = range.first + offset;
-    unsigned next = 32, age = 0;
+    unsigned next = 32, age = 0, interval = poll;
     bool live = lane < count;
     unsigned id = live ? first + lane : first;
     decltype(process.start(id)) state{};
@@ -122,9 +159,9 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table, con
     Moments local[N]{};
 
     for (;;) {
-        // Poll every 64 steps, then drain without votes after the final refill.
+        // After the final refill, drain without further votes.
         if (live) {
-            const unsigned end = next < count ? min(age + poll, steps) : steps;
+            const unsigned end = next < count ? min(age + interval, steps) : steps;
             const bool stopped = advance<Rows>(table, high, id, age, end, process, state);
             if (stopped || age == steps) {
                 const auto values = process.finish(id, state, age, stopped);
@@ -149,7 +186,13 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table, con
         if (next >= count) break;
         const unsigned holes = __ballot_sync(0xffffffffu, !live);
         const unsigned vacancies = __popc(holes);
-        if (vacancies < 4) continue;
+        if (vacancies < 4) {
+            // Sparse exits leave too few holes to refill. For medium
+            // horizons with three lookup rows, finish the current wave
+            // before polling again. Keep all remaining IDs in the queue.
+            if (Rows == 3 && steps <= 256) interval = steps;
+            continue;
+        }
         // Only holes take new IDs. Survivors keep their state and age.
         const unsigned rank = __popc(holes & ((1u << lane) - 1));
         const unsigned take = min(vacancies, count - next);
@@ -340,7 +383,7 @@ public:
         if (!out || range.count < 1 || range.count > capacity_ ||
             range.first > ~0u - unsigned(range.count - 1))
             throw std::invalid_argument("Invalid output or path range");
-        const int n = summaries(range.count);
+        int n = summaries(range.count);
         if (n == 1) {
             dispatch<N, true>(range, process, out, 1, 1, stream);
             return;
@@ -350,6 +393,20 @@ public:
         // four paths per lane on average.
         if constexpr (N > 1) {
             dispatch<N, true>(range, process, partials_, n, n, stream);
+        } else if (steps_ <= 32 && range.count >= 131072 && range.count % detail::short_tile == 0) {
+            // At this capacity both table halves are resident. The last
+            // block may contain idle warps, but every active warp is full.
+            n = range.count / detail::short_tile;
+            constexpr int warps = detail::threads / 32;
+            const dim3 grid((n + warps - 1) / warps, replicas_);
+            const auto* high = table_.get() + table_count();
+            if (range.first + unsigned(range.count - 1) < (1u << 24))
+                detail::simulate_short<3><<<grid, detail::threads, 0, stream>>>(
+                    range, steps_, table_.get(), high, process, partials_, n);
+            else
+                detail::simulate_short<4><<<grid, detail::threads, 0, stream>>>(
+                    range, steps_, table_.get(), high, process, partials_, n);
+            detail::check(cudaGetLastError());
         } else if (range.count <= detail::small_range && steps_ > 8) {
             dispatch<1, true>(range, process, partials_, n, n, stream);
         } else {

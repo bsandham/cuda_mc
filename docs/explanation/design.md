@@ -45,11 +45,21 @@ barrier. For a new process, [test both modes](../how-to/launch.md).
 ## When lanes get more work
 
 A scalar launch uses one path per lane up to 128 paths, or up to 32,768
-paths for horizons longer than eight steps. Larger scalar launches use
-warp refill. Each refill warp owns up to 128 paths. Every 64 steps a
-ballot identifies free lanes. When at least four are free, they take new
-IDs. Survivors keep their state. After the last admission the lanes drain
-independently.
+paths for horizons longer than eight steps.
+
+For at most 32 steps and at least 131,072 paths per seed, a scalar launch
+divisible into full groups of 512 paths assigns one group per warp.
+Each lane processes four groups of four paths, keeping the mean and
+centred second moment in FP64. A balanced warp reduction combines the
+16-path summaries. This changes the merge order and can change rounding.
+
+Other scalar launches use warp refill. Each refill warp owns up to 128
+paths. A ballot after 64 steps identifies free lanes. When at least four
+are free, they take new IDs. Survivors keep their state. Polls continue
+at 64-step intervals. With three lookup rows and at most 256 steps,
+a poll with fewer than four vacancies switches that warp to finishing
+each wave before admitting more paths. After the last admission the
+lanes drain independently.
 
 Multiple payoffs always use one path per lane. Fixed assignments merge
 within a block. A single block can write final results directly. Larger

@@ -280,6 +280,22 @@ void test_replicas() {
     Buffer<gpu::Moments> grouped(width * seeds.size()), one(width);
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    // Short scalar launches write fewer partials per seed than refill.
+    // Exercise a partially occupied last block and padded lookup tables.
+    {
+        constexpr int paths = 131072 + 512;
+        auto batch = gpu::Engine::replicated(paths, 9, seeds);
+        batch.launch({7, paths}, Scalar{}, grouped.data, stream);
+        check(cudaStreamSynchronize(stream));
+        for (unsigned r = 0; r < seeds.size(); ++r) {
+            gpu::Engine single(paths, 9, seeds[r]);
+            single.launch({7, paths}, Scalar{}, one.data, stream);
+            check(cudaStreamSynchronize(stream));
+            REQUIRE(grouped[r].count == paths);
+            REQUIRE(std::abs(grouped[r].mean - one[0].mean) < 1.e-10);
+            REQUIRE(std::abs(grouped[r].m2 - one[0].m2) < 1.e-10 * one[0].m2);
+        }
+    }
     // An odd number of pairs forces padding between seed tables.
     auto engine = gpu::Engine::replicated(32769, 65, seeds, width);
     for (int n : {31, 128, 129, 4096, 32769}) {
@@ -356,6 +372,12 @@ int main() {
         test_paths(n, 65, ~0u - unsigned(n - 1));
     for (int steps : {1, 2, 3, 4, 7, 8, 9, 15, 17, 31, 32, 33, 252, 999})
         test_paths(515, steps, (1u << 24) - 300);
+    // Full short-path warps, idle warps in the last block and fallback tails.
+    test_paths(131072, 1, 0);
+    test_paths(131072 + 512, 32, ~0u - (131072 + 511), true);
+    test_paths(131073, 8, 0);
+    test_paths(131072, 33, 0);
+    test_paths(131073, 252, 0);
     test_paths(2051, 1, 0);
     test_paths(2051, 16, 0);
     test_paths(2051, 1000, 0);
