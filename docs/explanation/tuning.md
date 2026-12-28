@@ -194,3 +194,52 @@ predates the sweep. Compile the current `benchmarks/sweep.cu` with
 `nvcc -O3 -std=c++17 -arch=sm_89` against its include directory and
 `libcuda_mc.a`. The replication driver already measures both strategies
 in one build. For the parent build only the separate loop is applicable.
+
+## Reusing tables across trials and scheduling medium grids
+
+Compared with `cd2c0b5` on an RTX 4070 SUPER under WSL2, NVCC 12.8.93,
+GCC 14.2, Release SM 89, 28 December 2026. Five process runs per build
+alternated order. Entries are medians [min, max] of process medians.
+GPU utilisation sampled before runs was 46–56%. The device was shared.
+
+Nsight Systems traced the original replica benchmark. Allocation took 27%
+of CUDA API time, stream synchronisation 20% and freeing 15%. Those are
+API shares, not fractions of total runtime. The trace lacked kernel timings.
+CUDA events in the benchmarks measure device work.
+
+[Reseeding](../reference/engine.md#reusing-the-allocation) keeps the device
+allocation and enqueues expansion before the walk on the same stream.
+The following wall times include fresh scramble preparation through readback.
+Each process measures 21 trials after three warm-ups. Reuse excludes one
+initial construction. Fresh trials end before engine destruction.
+
+| 32 seeds × paths, 252 steps | Fresh grouped ms | Reused ms | Speedup |
+|---|---:|---:|---:|
+| 4,096 | 1.126 [0.958, 1.214] | 0.398 [0.386, 0.406] | 2.83× |
+| 32,768 | 1.711 [1.543, 1.727] | 0.978 [0.959, 1.060] | 1.75× |
+| 131,072 | 4.212 [3.686, 4.603] | 3.350 [2.673, 3.522] | 1.26× |
+
+Constructing 32 separate engines took 5.409 ms for 4,096 paths each.
+The 13.58× difference includes the grouping feature already in the baseline.
+
+For a mixed comparison, sum the six wall medians from
+`benchmark_sampling --validation`, the batch wall median from
+`benchmark_portfolio` and all three grouped wall medians from
+`benchmark_replicates` per run. Switching those three to reseeding took
+the sum from 9.299 [8.251, 9.739] to 6.956 [6.050, 7.114] ms (1.34×).
+Fresh grouping on the new build gave 9.659 [8.333, 9.778] ms. This mix
+weights each case once and excludes the one-time cost of reusable engines.
+
+For 64–256 steps, fixed assignment now extends to 65,536 paths. Within
+a block the final merge covers at most 128 paths and can use the same
+reciprocal table as refill. The direct 65,536-path, 252-step walk at −4 in
+`benchmark_sweep` fell from 47.232 [47.216, 47.360] to 39.424
+[38.656, 39.808] µs. The equivalent 524,288-path walk was flat.
+All 20 sweep cases matched printed means and M2 within 1e-10 scaled
+tolerance. All six validation RMSEs and the portfolio checksum matched
+at printed precision.
+
+The 524,288-path bridge at 252 steps and −4 initially rose from 308 to
+411 µs. Four further alternating runs per build gave 305.15–306.02 µs
+before and 304.90–305.92 µs after. The simulation kernel's SASS matched
+exactly. The initial slowdown did not reproduce.

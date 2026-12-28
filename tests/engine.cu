@@ -333,7 +333,26 @@ void test_replicas() {
         REQUIRE(full[j].count == boundary.count && grouped[j].count == boundary.count);
         REQUIRE(full[j].mean == grouped[j].mean && full[j].m2 == grouped[j].m2);
     }
-    // Reuse a portfolio workspace for one result per seed on the refill path.
+    // Refresh both an upgraded and a contiguous table, then check a fresh reference.
+    const std::vector<std::uint64_t> next{1, 2, 3, 4};
+    auto narrow = gpu::Engine::replicated(32769, 65, seeds, width);
+    auto fresh = gpu::Engine::replicated(32769, 65, next, width);
+    for (auto* target : {&engine, &eager, &narrow}) {
+        target->reseed(next, stream);
+        target->launch_batch<width>(boundary, Paired{}, grouped.data, stream);
+        fresh.launch_batch<width>(boundary, Paired{}, full.data, stream);
+        check(cudaStreamSynchronize(stream));
+        for (unsigned j = 0; j < width * seeds.size(); ++j) {
+            REQUIRE(grouped[j].count == boundary.count);
+            REQUIRE(full[j].mean == grouped[j].mean && full[j].m2 == grouped[j].m2);
+        }
+    }
+    try {
+        engine.reseed({1}, stream);
+        REQUIRE(false);
+    } catch (const std::invalid_argument&) {}
+    engine.reseed(seeds, stream);
+    // Reuse a portfolio workspace for one result per seed on the scalar path.
     engine.launch({0, 32769}, Scalar{}, grouped.data, stream);
     check(cudaStreamSynchronize(stream));
     for (unsigned r = 0; r < seeds.size(); ++r) {
@@ -367,7 +386,10 @@ int main() {
     test_paths(24576, 65, 0);
     test_paths(24576, 252, 0);
     test_paths(16385, 129, 0);
-    for (int n : {32767, 32768, 32769}) test_paths(n, 252, (1u << 24) - 1234);
+    test_paths(65536, 63, 0);
+    test_paths(65536, 64, 0);
+    test_paths(65536, 257, 0);
+    for (int n : {32767, 32768, 32769, 65535, 65536, 65537}) test_paths(n, 252, (1u << 24) - 1234);
     for (int n : {1, 31, 32, 33, 127, 128, 129, 4099, 100003})
         test_paths(n, 65, ~0u - unsigned(n - 1));
     for (int steps : {1, 2, 3, 4, 7, 8, 9, 15, 17, 31, 32, 33, 252, 999})

@@ -19,6 +19,25 @@ The product of `ceil(capacity / 128)`, the number of seeds and the reserved
 payoff count must fit a signed 32-bit segment offset. Available GPU memory
 can impose a smaller limit.
 
+## Reusing the allocation
+
+For repeated trials with new scrambles, call `engine.reseed(seeds, stream)`
+with the original number of seeds (one for a scalar engine). Finish prior
+work on this engine and retire any graphs using it first. Reseeding during
+capture is unsupported. The call prepares a new host basis and queues the
+table updates on the supplied stream. Launch on that stream or wait for
+the updates before using another stream. The engine keeps the host upload
+buffer alive. It retains any upper table already allocated.
+
+```cpp
+auto engine = cuda_mc::Engine::replicated(paths, steps, first_seeds);
+engine.launch_bridge({0, paths}, walk, out, stream);
+// Queue any result copy here, then check synchronisation before reuse.
+if (cudaStreamSynchronize(stream) != cudaSuccess) throw std::runtime_error("trial failed");
+engine.reseed(next_seeds, stream);
+engine.launch_bridge({0, paths}, walk, out, stream);
+```
+
 ## Launches
 
 Each call takes `(PathRange range, Process process, Moments* out, cudaStream_t stream)`.

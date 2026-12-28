@@ -45,7 +45,8 @@ barrier. For a new process, [test both modes](../how-to/launch.md).
 ## When lanes get more work
 
 A scalar launch uses one path per lane up to 128 paths, or up to 32,768
-paths for horizons longer than eight steps.
+paths for horizons longer than eight steps. For 64–256 steps the cutoff
+rises to 65,536 paths.
 
 For at most 32 steps and at least 131,072 paths per seed, a scalar launch
 divisible into full groups of 512 paths assigns one group per warp.
@@ -63,6 +64,6 @@ lanes drain independently.
 
 Multiple payoffs always use one path per lane. Fixed assignments merge
 within a block. A single block can write final results directly. Larger
-batches use a segmented reduction. Refill uses cached FP64 reciprocals
+batches use a segmented reduction. Refill and the final within-block merge use cached FP64 reciprocals
 for bounded Welford updates. These [scheduling and reduction choices](tuning.md)
 can change rounding even when each path sees the same draws.

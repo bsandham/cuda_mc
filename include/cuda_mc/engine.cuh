@@ -78,7 +78,10 @@ inline void check(cudaError_t status) {
 }
 
 // Short launches need enough warps to cover the device.
-constexpr int small_range = 1 << 15;
+// At longer horizons, refill pays off earlier as path lengths diverge.
+constexpr int small_range(unsigned steps) {
+    return steps >= 64 && steps <= 256 ? 65536 : 32768;
+}
 
 constexpr unsigned poll = 64;
 
@@ -228,7 +231,7 @@ __global__ void simulate(PathRange range, unsigned steps, const Quad* table, con
             Moments result = summaries[0][k];
             #pragma unroll
             for (int j = 1; j < threads / 32; ++j)
-                result = Merge<>{}(result, summaries[j][k]);
+                result = Merge<true>{}(result, summaries[j][k]);
             partials[std::size_t(k) * stride + blockIdx.x] = result;
         }
     }
@@ -245,7 +248,7 @@ class Engine {
     // Empty seeds mean both halves were allocated together at construction.
     // Otherwise keep the upload source alive for asynchronous or captured use.
     std::vector<std::uint64_t> seeds_;
-    std::vector<detail::Basis> wide_upload_;
+    std::vector<detail::Basis> wide_upload_, reseed_upload_;
     std::unique_ptr<detail::Quad, decltype(&cudaFree)> table_{nullptr, cudaFree};
     std::unique_ptr<detail::Quad, decltype(&cudaFree)> upper_{nullptr, cudaFree};
     float2* bridge_;
@@ -360,6 +363,27 @@ public:
         return Engine(capacity, steps, seeds.data(), int(seeds.size()), outputs);
     }
 
+    /// Replace the scrambles without reallocating the device workspace.
+    /// Finish prior work and retire graphs referencing this engine before reseeding.
+    /// Launch on the same stream (or wait for it) before consuming the new tables.
+    /// The upload buffer remains owned by the engine until the next reseed.
+    void reseed(const std::vector<std::uint64_t>& seeds, cudaStream_t stream) {
+        if (seeds.size() != std::size_t(replicas_))
+            throw std::invalid_argument("Reseeding requires the original replica count");
+        cudaStreamCaptureStatus capture;
+        detail::check(cudaStreamIsCapturing(stream, &capture));
+        if (capture != cudaStreamCaptureStatusNone)
+            throw std::invalid_argument("Cannot reseed during graph capture");
+
+        const bool narrow = !seeds_.empty() && !upper_;
+        reseed_upload_ = detail::prepare(steps_, seeds.data(), seeds.size(),
+                                         narrow ? 65535u : ~0u);
+        if (!seeds_.empty()) seeds_ = seeds;
+        wide_upload_.clear();
+        expand_basis(reseed_upload_, table_.get(), stream);
+        if (upper_) expand_basis(reseed_upload_, upper_.get(), stream);
+    }
+
     /// Enqueue a scalar process with start, step and finish callbacks.
     /// Write one Moments per seed to out on the supplied stream.
     template<class Process>
@@ -407,7 +431,7 @@ public:
                 detail::simulate_short<4><<<grid, detail::threads, 0, stream>>>(
                     range, steps_, table_.get(), high, process, partials_, n);
             detail::check(cudaGetLastError());
-        } else if (range.count <= detail::small_range && steps_ > 8) {
+        } else if (range.count <= detail::small_range(steps_) && steps_ > 8) {
             dispatch<1, true>(range, process, partials_, n, n, stream);
         } else {
             constexpr int per_block = detail::threads / 32;
