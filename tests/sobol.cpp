@@ -130,6 +130,40 @@ int main() {
             }
         }
     }
+    // Batch prepare edges: an empty batch is empty (and never dereferences
+    // the null seed pointer), a one-seed batch is byte-identical to the
+    // single-seed overload, and horizon validation runs before any seed
+    // is touched, so invalid steps throw even with count 0 / null seeds.
+    if (!cuda_mc::detail::prepare(65, nullptr, 0, 0).empty()) {
+        std::fprintf(stderr, "prepare(65, nullptr, 0, 0) is not empty\n");
+        return 1;
+    }
+    {
+        const std::uint64_t seed = ~0ULL;
+        const auto batch = cuda_mc::detail::prepare(65, &seed, 1, ~0u);
+        const auto single = cuda_mc::detail::prepare(65, seed);
+        if (batch.size() != single.size() ||
+            std::memcmp(batch.data(), single.data(),
+                        batch.size() * sizeof(batch[0])) != 0) {
+            std::fprintf(stderr,
+                         "one-seed batch prepare differs from single-seed\n");
+            return 1;
+        }
+    }
+    for (int steps : {0, -1, 1001}) {
+        bool rejected = false;
+        try {
+            (void)cuda_mc::detail::prepare(steps, nullptr, 0, 0);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected) {
+            std::fprintf(stderr,
+                         "batch prepare(%d, nullptr, 0, 0) did not throw\n",
+                         steps);
+            return 1;
+        }
+    }
     std::mt19937 random(42);
     for (auto seed : {0ULL, 0x917354b601234567ULL, ~0ULL}) {
         // Odd horizons 7/17/65 have pair counts 4/9/33, straddling the
