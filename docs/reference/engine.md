@@ -19,6 +19,10 @@ The product of `ceil(capacity / 128)`, the number of seeds and the reserved
 payoff count must fit a signed 32-bit segment offset. Available GPU memory
 can impose a smaller limit.
 
+Invalid capacity, steps, seed count or outputs, and an over-large segment
+product, throw `std::invalid_argument` before any device allocation; CUDA
+failures during construction throw `std::runtime_error`.
+
 ## Reusing the allocation
 
 For repeated trials with new scrambles, call `engine.reseed(seeds, stream)`
