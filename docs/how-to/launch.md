@@ -75,6 +75,29 @@ a mode.
 
 For 524,288 paths, launch `{0, 262144}` then `{262144, 262144}` on the
 same stream with separate output buffers. Keep the seed, horizon and mode
-fixed to preserve the draws for each ID. Combine the means by weighting
-each by its path count. The [reduction order](../explanation/design.md)
+fixed to preserve the draws for each ID. The [reduction order](../explanation/design.md)
 can change the last bits.
+
+Combine the two `Moments` results `a` and `b` with the same pooled
+arithmetic the engine uses internally (Chan's parallel merge). The pooled
+mean weights each mean by its path count, and the pooled `m2` adds a
+correction for the gap between the two means — adding `a.m2 + b.m2` alone
+understates the variance whenever the split means differ:
+
+```cpp
+cuda_mc::Moments combine(cuda_mc::Moments a, cuda_mc::Moments b) {
+    if (a.count == 0) return b;
+    if (b.count == 0) return a;
+    const unsigned count = a.count + b.count;
+    const double delta = b.mean - a.mean;
+    const double weight = double(b.count) / count;
+    return {a.mean + delta * weight,
+            a.m2 + b.m2 + delta * delta * a.count * weight, count};
+}
+```
+
+That is, with counts `na` and `nb`, the pooled mean is
+`(na * a.mean + nb * b.mean) / (na + nb)` and the pooled `m2` is
+`a.m2 + b.m2 + (a.mean - b.mean)^2 * na * nb / (na + nb)`. Apply `combine`
+pairwise to fold in more than two splits, one output at a time. The pooled
+variance is then `m2 / count`, as for a single launch.
