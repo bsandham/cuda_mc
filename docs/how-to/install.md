@@ -11,9 +11,13 @@ cmake --install build --prefix "$PWD/build/prefix"
 The install contains CUDA headers, a static library for CPU table preparation
 and the `cuda_mc::cuda_mc` target. CMake fetches the checksum-verified
 [Sobol header package](https://github.com/bsandham/sobol/releases/tag/v0.5.0)
-when building the library. The C++23 translation unit calls `PathNet` and
+when building the library. The C++23 translation unit calls Sobol 0.5.0's
+batch export (`sobol::detail::packed_lms`, via `<sobol/path_batch.hpp>`) and
 NVCC sees only the C++17-compatible `PathBasis` record. The install includes
 that header and its licence. Consumers need no separate Sobol installation.
+If the library was built with OpenMP, batch table preparation is parallel
+and `find_package(cuda_mc)` requires OpenMP in turn; a build without OpenMP
+prepares tables serially and imposes no such requirement on consumers.
 
 ## Test the installed package
 
